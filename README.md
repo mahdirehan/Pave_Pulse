@@ -75,5 +75,13 @@ The app requires the following permissions:
 
 ---
 
-© 2025 Paveagent
+## Changelog
 
+### 2025-12-23
+- **UI Update**: Moved the real-time IRI readings display in `ActiveSurveyFragment` from the center of the screen to the top overlay (below the stats bar) for better visibility.
+- **UI Update**: Resized IRI display elements (text size and padding) to be more compact.
+- **Icon Update**: Updated the application launcher icon (`ic_launcher`) with the new Paveagent logo design and removed adaptive icon configuration to ensure consistent branding.
+
+---
+
+© 2025 Paveagent
