@@ -1,0 +1,197 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- ========================================== -->
+    <!-- Paveagent Theme - Matching React App      -->
+    <!-- ========================================== -->
+    
+    <!-- Base application theme -->
+    <style name="Theme.VIANOVAANDROID" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <!-- Primary brand color (Mint) -->
+        <item name="colorPrimary">@color/primary</item>
+        <item name="colorPrimaryVariant">@color/primary_dark</item>
+        <item name="colorOnPrimary">@color/on_primary</item>
+        
+        <!-- Secondary brand color (Linen) -->
+        <item name="colorSecondary">@color/secondary</item>
+        <item name="colorSecondaryVariant">@color/secondary_dark</item>
+        <item name="colorOnSecondary">@color/on_secondary</item>
+        
+        <!-- Background colors -->
+        <item name="android:colorBackground">@color/background</item>
+        <item name="colorSurface">@color/surface</item>
+        <item name="colorOnSurface">@color/text_primary</item>
+        
+        <!-- Error color -->
+        <item name="colorError">@color/status_error</item>
+        <item name="colorOnError">@color/white</item>
+        
+        <!-- Status bar color -->
+        <item name="android:statusBarColor">@color/primary_dark</item>
+        <item name="android:navigationBarColor">@color/surface</item>
+        
+        <!-- Window background -->
+        <item name="android:windowBackground">@color/background</item>
+        
+        <!-- Default text appearance -->
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_secondary</item>
+    </style>
+
+    <!-- No Action Bar variant -->
+    <style name="Theme.VIANOVAANDROID.NoActionBar">
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+    </style>
+
+    <!-- App Bar Overlay -->
+    <style name="Theme.VIANOVAANDROID.AppBarOverlay" parent="ThemeOverlay.AppCompat.Dark.ActionBar">
+        <item name="android:textColorPrimary">@color/white</item>
+    </style>
+
+    <!-- Popup Overlay -->
+    <style name="Theme.VIANOVAANDROID.PopupOverlay" parent="ThemeOverlay.AppCompat.Light">
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_secondary</item>
+        <item name="android:background">@color/surface</item>
+        <item name="android:colorBackground">@color/surface</item>
+    </style>
+
+    <!-- ========================================== -->
+    <!-- Button Styles                             -->
+    <!-- ========================================== -->
+    
+    <!-- Primary Button (Filled) -->
+    <style name="Widget.Paveagent.Button.Primary" parent="Widget.MaterialComponents.Button">
+        <item name="android:backgroundTint">@color/primary</item>
+        <item name="android:textColor">@color/on_primary</item>
+        <item name="cornerRadius">12dp</item>
+        <item name="android:paddingTop">16dp</item>
+        <item name="android:paddingBottom">16dp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+    
+    <!-- Action Button (Red - for Start/Stop Recording) -->
+    <style name="Widget.Paveagent.Button.Action" parent="Widget.MaterialComponents.Button">
+        <item name="android:backgroundTint">@color/action_record</item>
+        <item name="android:textColor">@color/white</item>
+        <item name="cornerRadius">12dp</item>
+        <item name="android:paddingTop">20dp</item>
+        <item name="android:paddingBottom">20dp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">18sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+    
+    <!-- Outlined Button -->
+    <style name="Widget.Paveagent.Button.Outlined" parent="Widget.MaterialComponents.Button.OutlinedButton">
+        <item name="strokeColor">@color/primary</item>
+        <item name="android:textColor">@color/primary</item>
+        <item name="cornerRadius">12dp</item>
+        <item name="android:paddingTop">14dp</item>
+        <item name="android:paddingBottom">14dp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">16sp</item>
+    </style>
+
+    <!-- ========================================== -->
+    <!-- Card Styles                               -->
+    <!-- ========================================== -->
+    
+    <style name="Widget.Paveagent.Card" parent="Widget.MaterialComponents.CardView">
+        <item name="cardBackgroundColor">@color/card</item>
+        <item name="cardCornerRadius">16dp</item>
+        <item name="cardElevation">2dp</item>
+        <item name="contentPadding">16dp</item>
+    </style>
+    
+    <style name="Widget.Paveagent.Card.Stat" parent="Widget.Paveagent.Card">
+        <item name="cardCornerRadius">12dp</item>
+        <item name="contentPadding">20dp</item>
+    </style>
+
+    <!-- ========================================== -->
+    <!-- Text Styles                               -->
+    <!-- ========================================== -->
+    
+    <!-- Headline (Dashboard Title) -->
+    <style name="TextAppearance.Paveagent.Headline1">
+        <item name="android:textSize">24sp</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:letterSpacing">0</item>
+    </style>
+    
+    <!-- Headline 2 (Section titles) -->
+    <style name="TextAppearance.Paveagent.Headline2">
+        <item name="android:textSize">20sp</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+    
+    <!-- Stat Value (Big numbers on cards) -->
+    <style name="TextAppearance.Paveagent.StatValue">
+        <item name="android:textSize">32sp</item>
+        <item name="android:textColor">@color/primary</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+    
+    <!-- Stat Label -->
+    <style name="TextAppearance.Paveagent.StatLabel">
+        <item name="android:textSize">14sp</item>
+        <item name="android:textColor">@color/text_secondary</item>
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
+    
+    <!-- Body Text -->
+    <style name="TextAppearance.Paveagent.Body1">
+        <item name="android:textSize">16sp</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:lineSpacingMultiplier">1.4</item>
+    </style>
+    
+    <!-- Caption -->
+    <style name="TextAppearance.Paveagent.Caption">
+        <item name="android:textSize">12sp</item>
+        <item name="android:textColor">@color/text_muted</item>
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
+    
+    <!-- HUD Large Value (IRI display) -->
+    <style name="TextAppearance.Paveagent.HUD.Value">
+        <item name="android:textSize">64sp</item>
+        <item name="android:textColor">@color/hud_text</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+    
+    <!-- HUD Label -->
+    <style name="TextAppearance.Paveagent.HUD.Label">
+        <item name="android:textSize">14sp</item>
+        <item name="android:textColor">@color/hud_text</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:alpha">0.7</item>
+        <item name="android:letterSpacing">0.1</item>
+    </style>
+    
+    <!-- HUD Stat -->
+    <style name="TextAppearance.Paveagent.HUD.Stat">
+        <item name="android:textSize">18sp</item>
+        <item name="android:textColor">@color/hud_text</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+
+    <!-- ========================================== -->
+    <!-- Bottom Navigation Style                   -->
+    <!-- ========================================== -->
+    
+    <style name="Widget.Paveagent.BottomNavigation" parent="Widget.MaterialComponents.BottomNavigationView">
+        <item name="backgroundTint">@color/surface</item>
+        <item name="itemIconTint">@color/bottom_nav_color</item>
+        <item name="itemTextColor">@color/bottom_nav_color</item>
+        <item name="labelVisibilityMode">labeled</item>
+    </style>
+
+</resources>

@@ -1,0 +1,44 @@
+<resources>
+    <!-- App Name - Updated for Paveagent branding -->
+    <string name="app_name">Paveagent</string>
+    <string name="app_name_full">Paveagent Road Survey</string>
+    <string name="app_tagline">Road Survey Application</string>
+    <string name="navigation_drawer_open">Open navigation drawer</string>
+    <string name="navigation_drawer_close">Close navigation drawer</string>
+    <string name="nav_header_title">Android Studio</string>
+    <string name="nav_header_subtitle">android.studio@android.com</string>
+    <string name="nav_header_desc">Navigation header</string>
+    <string name="action_settings">Settings</string>
+
+    <string name="menu_home">Home</string>
+    <string name="menu_gallery">Gallery</string>
+    <string name="menu_slideshow">Slideshow</string>
+    <string name="title_home">Home</string>
+
+    <string name="about_text">Via Nova Android is a road survey application designed to help assess road conditions and collect valuable data about road infrastructure.
+
+    Features:
+    - Record road surveys with GPS tracking
+    - Measure vehicle acceleration and movement
+    - Capture video documentation
+    - Generate detailed reports
+    - Export data in KML format
+
+    How to use:
+    1. Start a new survey from the main screen
+    2. Mount your device securely in your vehicle
+    3. Drive normally along the route you wish to survey
+    4. End the survey when complete
+    5. Access your survey data from the Survey History
+
+    The application uses your device\'s sensors to collect data about road conditions, helping to identify areas that may need maintenance or improvement.
+
+    For best results:
+    - Ensure your device is firmly mounted
+    - Calibrate the accelerometer before use
+    - Maintain a consistent speed when possible
+    - Keep the app running in the foreground
+
+    Version 1.0
+    © 2024 Via Nova Android</string>
+</resources>

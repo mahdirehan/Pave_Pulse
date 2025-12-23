@@ -1,0 +1,290 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/black">
+
+    <!-- Camera Preview (Bottom Layer) -->
+    <androidx.camera.view.PreviewView
+        android:id="@+id/cameraPreview"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- HUD Overlay (Top Layer - Transparent) -->
+    <androidx.constraintlayout.widget.ConstraintLayout
+        android:id="@+id/hudOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
+
+        <!-- Status Bar (Top) -->
+        <LinearLayout
+            android:id="@+id/statusBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:padding="12dp"
+            android:gravity="center_vertical"
+            android:background="@color/hud_background"
+            app:layout_constraintTop_toTopOf="parent">
+
+            <!-- GPS Signal Indicator -->
+            <ImageView
+                android:id="@+id/iconGps"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:src="@drawable/ic_gps"
+                app:tint="@color/gps_excellent" />
+
+            <TextView
+                android:id="@+id/textGpsSignal"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="GPS"
+                android:textColor="@color/hud_text"
+                android:textSize="12sp"
+                android:layout_marginStart="4dp" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+
+            <!-- Recording Indicator -->
+            <View
+                android:id="@+id/recordingDot"
+                android:layout_width="12dp"
+                android:layout_height="12dp"
+                android:background="@drawable/bg_recording_dot" />
+
+            <TextView
+                android:id="@+id/textRecording"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="REC"
+                android:textColor="@color/action_record"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:layout_marginStart="6dp" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+
+            <!-- Battery -->
+            <ImageView
+                android:id="@+id/iconBattery"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:src="@drawable/ic_battery"
+                app:tint="@color/hud_text" />
+
+            <TextView
+                android:id="@+id/textBattery"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="100%"
+                android:textColor="@color/hud_text"
+                android:textSize="12sp"
+                android:layout_marginStart="4dp" />
+
+        </LinearLayout>
+
+        <!-- Stats Bar (Below Status Bar) -->
+        <LinearLayout
+            android:id="@+id/statsBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:paddingHorizontal="16dp"
+            android:paddingVertical="12dp"
+            android:background="@color/overlay_dark"
+            app:layout_constraintTop_toBottomOf="@id/statusBar">
+
+            <!-- Speed -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:gravity="center">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="SPEED"
+                    style="@style/TextAppearance.Paveagent.HUD.Label" />
+
+                <TextView
+                    android:id="@+id/textSpeed"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="0 km/h"
+                    style="@style/TextAppearance.Paveagent.HUD.Stat" />
+
+            </LinearLayout>
+
+            <!-- Distance -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:gravity="center">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="DISTANCE"
+                    style="@style/TextAppearance.Paveagent.HUD.Label" />
+
+                <TextView
+                    android:id="@+id/textDistance"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="0 m"
+                    style="@style/TextAppearance.Paveagent.HUD.Stat" />
+
+            </LinearLayout>
+
+            <!-- Time -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:gravity="center">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="TIME"
+                    style="@style/TextAppearance.Paveagent.HUD.Label" />
+
+                <TextView
+                    android:id="@+id/textDuration"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="00:00"
+                    style="@style/TextAppearance.Paveagent.HUD.Stat" />
+
+            </LinearLayout>
+
+        </LinearLayout>
+
+        <!-- Center IRI Display -->
+        <LinearLayout
+            android:id="@+id/iriContainer"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:gravity="center"
+            app:layout_constraintTop_toTopOf="parent"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintEnd_toEndOf="parent">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="CURRENT IRI"
+                android:textColor="@color/hud_text"
+                android:textSize="16sp"
+                android:alpha="0.7"
+                android:letterSpacing="0.1"
+                android:layout_marginBottom="16dp" />
+
+            <!-- IRI Value Box -->
+            <LinearLayout
+                android:id="@+id/iriValueBox"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_iri_indicator"
+                android:gravity="center"
+                android:paddingHorizontal="32dp"
+                android:paddingVertical="20dp">
+
+                <TextView
+                    android:id="@+id/textIriValue"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="0.0"
+                    android:textColor="@color/white"
+                    android:textSize="64sp"
+                    android:fontFamily="sans-serif-medium" />
+
+            </LinearLayout>
+
+            <!-- IRI Status -->
+            <TextView
+                android:id="@+id/textIriStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Good"
+                android:textColor="@color/hud_text"
+                android:textSize="18sp"
+                android:fontFamily="sans-serif-medium"
+                android:layout_marginTop="16dp" />
+
+            <!-- Max IRI & Data Points -->
+            <TextView
+                android:id="@+id/textIriStats"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="MAX IRI: 0.0 • DATA POINTS: 0"
+                android:textColor="@color/hud_text"
+                android:textSize="12sp"
+                android:alpha="0.5"
+                android:layout_marginTop="24dp" />
+
+        </LinearLayout>
+
+        <!-- Bottom Controls -->
+        <LinearLayout
+            android:id="@+id/bottomControls"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="16dp"
+            android:background="@color/scrim"
+            app:layout_constraintBottom_toBottomOf="parent">
+
+            <!-- Stop Button -->
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/buttonStop"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="STOP RECORDING"
+                android:textColor="@color/white"
+                android:textSize="18sp"
+                android:textStyle="bold"
+                android:textAllCaps="false"
+                android:paddingTop="16dp"
+                android:paddingBottom="16dp"
+                app:backgroundTint="@color/action_record"
+                app:cornerRadius="12dp"
+                app:icon="@drawable/ic_stop"
+                app:iconGravity="textStart"
+                app:iconTint="@color/white" />
+
+            <!-- Recording Mode Label -->
+            <TextView
+                android:id="@+id/textRecordingMode"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Recording IRI"
+                android:textColor="@color/hud_text"
+                android:textSize="12sp"
+                android:alpha="0.5"
+                android:layout_gravity="center"
+                android:layout_marginTop="12dp" />
+
+        </LinearLayout>
+
+    </androidx.constraintlayout.widget.ConstraintLayout>
+
+</FrameLayout>
+

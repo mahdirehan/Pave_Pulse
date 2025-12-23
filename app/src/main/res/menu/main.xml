@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    
+    <item
+        android:id="@+id/action_recording_indicator"
+        android:icon="@drawable/ic_recording"
+        android:title="Recording"
+        android:visible="false"
+        app:showAsAction="always"/>
+    
+    <item
+        android:id="@+id/action_test_api"
+        android:title="Test API"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_network_diagnostic"
+        android:title="Network Diagnostic"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_test_sensor"
+        android:title="Test Sensor"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_force_data"
+        android:title="Force Data"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_raw_test"
+        android:title="Raw Test"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_raw_data"
+        android:title="Raw Data"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_force_event"
+        android:title="Force Event"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_registration_test"
+        android:title="Registration Test"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_force_raw"
+        android:title="Force Raw"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_data_status"
+        android:title="Data Status"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_restart_gps"
+        android:title="Restart GPS"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_check_gps"
+        android:title="Check GPS Status"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_test_gps"
+        android:title="Test GPS Functionality"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_test_acceleration"
+        android:title="Test Acceleration Data"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_validate_data"
+        android:title="Validate Data Quality"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_test_axis"
+        android:title="Test Axis Separation"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_settings"
+        android:title="Settings"
+        app:showAsAction="never"/>
+    
+    <item
+        android:id="@+id/action_logout"
+        android:title="Logout"
+        app:showAsAction="never"/>
+        
+</menu>

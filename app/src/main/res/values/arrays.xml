@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="vehicle_types">
+        <item>Car</item>
+        <item>Truck</item>
+        <item>Bus</item>
+        <item>Motorcycle</item>
+    </string-array>
+
+    <string-array name="anchorage_types">
+        <item>Mount or bracket</item>
+        <item>Dashboard</item>
+        <item>Cup holder</item>
+        <item>Other</item>
+    </string-array>
+</resources> 

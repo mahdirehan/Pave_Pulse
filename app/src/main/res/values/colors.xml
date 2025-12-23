@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Legacy Colors (keeping for compatibility) -->
+    <color name="purple_200">#FFBB86FC</color>
+    <color name="purple_500">#FF6200EE</color>
+    <color name="purple_700">#FF3700B3</color>
+    <color name="teal_200">#FF03DAC5</color>
+    <color name="teal_700">#FF018786</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+    <color name="blue">#1E88E5</color>
+
+    <!-- ========================================== -->
+    <!-- Paveagent Design System Colors            -->
+    <!-- Matching React App Theme                  -->
+    <!-- ========================================== -->
+    
+    <!-- Primary Colors (Mint/Teal) -->
+    <color name="primary">#6EC4B8</color>
+    <color name="primary_dark">#4A9B8E</color>
+    <color name="primary_light">#9EDBD2</color>
+    <color name="on_primary">#FFFFFF</color>
+    
+    <!-- Secondary Colors (Linen/Cream) -->
+    <color name="secondary">#E8DCC4</color>
+    <color name="secondary_dark">#C4B8A0</color>
+    <color name="on_secondary">#3D4A3E</color>
+    
+    <!-- Background Colors -->
+    <color name="background">#F5F0E8</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="card">#FFFFFF</color>
+    <color name="card_elevated">#FAFAFA</color>
+    
+    <!-- Text Colors -->
+    <color name="text_primary">#3D4A3E</color>
+    <color name="text_secondary">#8B7E74</color>
+    <color name="text_muted">#A8A29E</color>
+    <color name="text_on_dark">#FFFFFF</color>
+    
+    <!-- Action Colors -->
+    <color name="action_record">#D32F2F</color>
+    <color name="action_record_dark">#B71C1C</color>
+    <color name="action_stop">#D32F2F</color>
+    <color name="action_ok">#388E3C</color>
+    <color name="action_warning">#FBC02D</color>
+    
+    <!-- IRI Status Colors (Road Quality Indicators) -->
+    <color name="iri_good">#4CAF50</color>
+    <color name="iri_fair">#FFC107</color>
+    <color name="iri_poor">#FF9800</color>
+    <color name="iri_very_poor">#F44336</color>
+    
+    <!-- Status Colors -->
+    <color name="status_success">#388E3C</color>
+    <color name="status_error">#D32F2F</color>
+    <color name="status_warning">#FBC02D</color>
+    <color name="status_info">#1976D2</color>
+    
+    <!-- GPS Signal Colors -->
+    <color name="gps_excellent">#4CAF50</color>
+    <color name="gps_good">#8BC34A</color>
+    <color name="gps_fair">#FFC107</color>
+    <color name="gps_poor">#FF9800</color>
+    <color name="gps_none">#9E9E9E</color>
+    
+    <!-- Border & Divider -->
+    <color name="border">#E0E0E0</color>
+    <color name="divider">#EEEEEE</color>
+    
+    <!-- Overlay Colors -->
+    <color name="overlay_dark">#80000000</color>
+    <color name="overlay_light">#40FFFFFF</color>
+    <color name="scrim">#99000000</color>
+    
+    <!-- Survey HUD Colors (for Active Survey screen) -->
+    <color name="hud_background">#CC000000</color>
+    <color name="hud_text">#FFFFFF</color>
+    <color name="hud_accent">#6EC4B8</color>
+</resources>
