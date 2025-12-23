@@ -10,7 +10,7 @@ import androidx.room.TypeConverters;
 
 import java.util.concurrent.Executors;
 
-@Database(entities = {Survey.class}, version = 1)
+@Database(entities = {Survey.class}, version = 1, exportSchema = false)
 @TypeConverters({DateConverter.class})
 public abstract class SurveyDatabase extends RoomDatabase {
     private static volatile SurveyDatabase INSTANCE;

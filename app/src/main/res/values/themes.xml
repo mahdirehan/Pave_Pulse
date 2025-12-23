@@ -115,6 +115,12 @@
     <!-- ========================================== -->
     <!-- Text Styles                               -->
     <!-- ========================================== -->
+
+    <!-- Base Text Appearance -->
+    <style name="TextAppearance.Paveagent" parent="TextAppearance.MaterialComponents.Body1">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:textColor">@color/text_primary</item>
+    </style>
     
     <!-- Headline (Dashboard Title) -->
     <style name="TextAppearance.Paveagent.Headline1">
@@ -160,6 +166,11 @@
         <item name="android:fontFamily">sans-serif</item>
     </style>
     
+    <!-- Base HUD Text Appearance -->
+    <style name="TextAppearance.Paveagent.HUD" parent="TextAppearance.Paveagent">
+        <item name="android:textColor">@color/hud_text</item>
+    </style>
+
     <!-- HUD Large Value (IRI display) -->
     <style name="TextAppearance.Paveagent.HUD.Value">
         <item name="android:textSize">64sp</item>
