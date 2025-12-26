@@ -1,16 +1,22 @@
 package com.example.vianovaandroid;
 
 import android.Manifest;
+import android.app.ProgressDialog;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.util.Base64;
 import android.util.Log;
+import android.view.LayoutInflater;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -25,10 +31,21 @@ import androidx.core.content.FileProvider;
 import androidx.recyclerview.widget.ItemTouchHelper;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.work.Data;
+import androidx.work.OneTimeWorkRequest;
+import androidx.work.WorkInfo;
+import androidx.work.WorkManager;
 
+import com.example.vianovaandroid.data.SupabaseClient;
+import com.example.vianovaandroid.data.SurveyData;
+import com.example.vianovaandroid.worker.ImageZipWorker;
 import com.google.android.gms.maps.model.LatLng;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -38,6 +55,7 @@ import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -45,20 +63,6 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
-
-import android.app.ProgressDialog;
-import org.json.JSONObject;
-import com.example.vianovaandroid.data.SupabaseClient;
-import com.example.vianovaandroid.data.SurveyData;
-import android.content.SharedPreferences;
-import android.content.Context;
-import android.util.Base64;
-import org.json.JSONArray;
-import org.json.JSONException;
-import android.view.LayoutInflater;
-import android.view.View;
-import android.view.ViewGroup;
-import java.nio.file.Files;
 
 public class SurveyHistoryActivity extends AppCompatActivity {
     private static final String TAG = "SurveyHistoryActivity";
@@ -321,6 +325,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 Intent shareIntent = new Intent(Intent.ACTION_SEND);
                 shareIntent.setType("application/vnd.google-earth.kml+xml");
                 shareIntent.putExtra(Intent.EXTRA_STREAM, fileUri);
+                shareIntent.setClipData(android.content.ClipData.newRawUri(null, fileUri));
                 shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
 
                 // Start the sharing activity
@@ -353,6 +358,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 Intent shareIntent = new Intent(Intent.ACTION_SEND);
                 shareIntent.setType("application/json");
                 shareIntent.putExtra(Intent.EXTRA_STREAM, fileUri);
+                shareIntent.setClipData(android.content.ClipData.newRawUri(null, fileUri));
                 shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
 
                 // Start the sharing activity
@@ -425,6 +431,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             private final Button downloadKmlButton;
             private final Button downloadMetadataButton;
             private final Button uploadToCloudButton;
+            private final Button exportImagesButton;
 
             ViewHolder(View view) {
                 super(view);
@@ -436,6 +443,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 downloadKmlButton = view.findViewById(R.id.downloadKmlButton);
                 downloadMetadataButton = view.findViewById(R.id.downloadMetadataButton);
                 uploadToCloudButton = view.findViewById(R.id.uploadToCloudButton);
+                exportImagesButton = view.findViewById(R.id.exportImagesButton);
             }
 
             void bind(SurveyData survey) {
@@ -452,7 +460,123 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 downloadKmlButton.setOnClickListener(v -> SurveyHistoryActivity.this.downloadKml(survey));
                 downloadMetadataButton.setOnClickListener(v -> SurveyHistoryActivity.this.downloadMetadata(survey));
                 uploadToCloudButton.setOnClickListener(v -> SurveyHistoryActivity.this.uploadToCloud(survey));
+                exportImagesButton.setOnClickListener(v -> SurveyHistoryActivity.this.exportSurveyImages(survey));
             }
+        }
+    }
+    
+    // ==================== Image Export with WorkManager ====================
+    
+    private void exportSurveyImages(SurveyData survey) {
+        // Check if images exist for this survey
+        File imagesDir = new File(getExternalFilesDir(null), 
+            "surveys/" + survey.getSurveyId() + "/images");
+        
+        if (!imagesDir.exists()) {
+            Toast.makeText(this, "No images folder found for this survey", 
+                Toast.LENGTH_SHORT).show();
+            return;
+        }
+        
+        File[] images = imagesDir.listFiles((dir, name) -> 
+            name.toLowerCase().endsWith(".jpg") || 
+            name.toLowerCase().endsWith(".jpeg") ||
+            name.toLowerCase().endsWith(".png"));
+        
+        if (images == null || images.length == 0) {
+            Toast.makeText(this, "No images found for this survey", 
+                Toast.LENGTH_SHORT).show();
+            return;
+        }
+        
+        int imageCount = images.length;
+        
+        // Show confirmation dialog
+        new AlertDialog.Builder(this)
+            .setTitle("Export Images")
+            .setMessage(String.format(Locale.US, 
+                "Export %d images as ZIP file?\nThis may take a moment.", imageCount))
+            .setPositiveButton("Export", (dialog, which) -> startZipCreation(survey))
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+    
+    private void startZipCreation(SurveyData survey) {
+        // Show progress dialog
+        ProgressDialog progressDialog = new ProgressDialog(this);
+        progressDialog.setTitle("Creating ZIP");
+        progressDialog.setMessage("Processing images...");
+        progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        progressDialog.setMax(100);
+        progressDialog.setCancelable(false);
+        progressDialog.show();
+        
+        // Create WorkManager request
+        Data inputData = new Data.Builder()
+            .putString(ImageZipWorker.KEY_SURVEY_ID, survey.getSurveyId())
+            .putString(ImageZipWorker.KEY_SURVEY_NAME, survey.getSurveyName())
+            .build();
+        
+        OneTimeWorkRequest zipRequest = new OneTimeWorkRequest.Builder(ImageZipWorker.class)
+            .setInputData(inputData)
+            .build();
+        
+        WorkManager workManager = WorkManager.getInstance(this);
+        workManager.enqueue(zipRequest);
+        
+        // Observe progress and result
+        workManager.getWorkInfoByIdLiveData(zipRequest.getId())
+            .observe(this, workInfo -> {
+                if (workInfo != null) {
+                    if (workInfo.getState() == WorkInfo.State.RUNNING) {
+                        Data progress = workInfo.getProgress();
+                        int progressValue = progress.getInt(ImageZipWorker.KEY_PROGRESS, 0);
+                        String currentFile = progress.getString(ImageZipWorker.KEY_CURRENT_FILE);
+                        progressDialog.setProgress(progressValue);
+                        if (currentFile != null) {
+                            progressDialog.setMessage("Processing: " + currentFile);
+                        }
+                        
+                    } else if (workInfo.getState() == WorkInfo.State.SUCCEEDED) {
+                        progressDialog.dismiss();
+                        String zipPath = workInfo.getOutputData().getString(ImageZipWorker.KEY_ZIP_PATH);
+                        int imageCount = workInfo.getOutputData().getInt(ImageZipWorker.KEY_IMAGE_COUNT, 0);
+                        
+                        if (zipPath != null) {
+                            Toast.makeText(this, 
+                                String.format(Locale.US, "ZIP created with %d images", imageCount),
+                                Toast.LENGTH_SHORT).show();
+                            shareZipFile(zipPath);
+                        }
+                        
+                    } else if (workInfo.getState() == WorkInfo.State.FAILED) {
+                        progressDialog.dismiss();
+                        String error = workInfo.getOutputData().getString("error");
+                        Toast.makeText(this, 
+                            "Failed to create ZIP: " + (error != null ? error : "Unknown error"), 
+                            Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+    }
+    
+    private void shareZipFile(String zipPath) {
+        try {
+            File zipFile = new File(zipPath);
+            Uri zipUri = FileProvider.getUriForFile(this,
+                getApplicationContext().getPackageName() + ".provider", zipFile);
+            
+            Intent shareIntent = new Intent(Intent.ACTION_SEND);
+            shareIntent.setType("application/zip");
+            shareIntent.putExtra(Intent.EXTRA_STREAM, zipUri);
+            shareIntent.setClipData(android.content.ClipData.newRawUri(null, zipUri));
+            shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            
+            startActivity(Intent.createChooser(shareIntent, "Share Images ZIP"));
+        } catch (Exception e) {
+            Log.e(TAG, "Error sharing ZIP file", e);
+            Toast.makeText(this, "Error sharing file: " + e.getMessage(), 
+                Toast.LENGTH_SHORT).show();
         }
     }
 

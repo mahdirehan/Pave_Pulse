@@ -63,8 +63,8 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="DOWNLOAD\nKML"
-                android:textSize="12sp"
+                android:text="KML"
+                android:textSize="11sp"
                 android:layout_marginEnd="4dp"
                 style="@style/Widget.MaterialComponents.Button.OutlinedButton"/>
 
@@ -73,8 +73,19 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="DOWNLOAD\nMETADATA"
-                android:textSize="12sp"
+                android:text="METADATA"
+                android:textSize="11sp"
+                android:layout_marginStart="4dp"
+                android:layout_marginEnd="4dp"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"/>
+            
+            <Button
+                android:id="@+id/exportImagesButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="IMAGES"
+                android:textSize="11sp"
                 android:layout_marginStart="4dp"
                 style="@style/Widget.MaterialComponents.Button.OutlinedButton"/>
         </LinearLayout>

@@ -9,11 +9,18 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.GradientDrawable;
+import android.location.Location;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.StatFs;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.util.Log;
+import android.util.Size;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -21,10 +28,14 @@ import android.view.animation.LinearInterpolator;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.appcompat.app.AlertDialog;
 import androidx.camera.core.CameraSelector;
+import androidx.camera.core.ImageCapture;
+import androidx.camera.core.ImageCaptureException;
 import androidx.camera.core.Preview;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
@@ -37,6 +48,7 @@ import com.example.vianovaandroid.survey.SurveyManager;
 import com.google.android.material.button.MaterialButton;
 import com.google.common.util.concurrent.ListenableFuture;
 
+import java.io.File;
 import java.util.Locale;
 import java.util.concurrent.ExecutionException;
 
@@ -50,6 +62,11 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     private static final String TAG = "ActiveSurveyFragment";
     private static final String ARG_SURVEY_NAME = "survey_name";
     private static final String ARG_SURVEY_MODE = "survey_mode";
+    
+    // Storage thresholds
+    private static final long MIN_STORAGE_BYTES = 100 * 1024 * 1024; // 100MB minimum
+    private static final long WARNING_STORAGE_BYTES = 200 * 1024 * 1024; // 200MB warning
+    private static final int MAX_RETRY_COUNT = 3;
 
     // UI Elements
     private PreviewView cameraPreview;
@@ -76,6 +93,12 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     private ObjectAnimator pulseAnimator;
     private float maxIRI = 0f;
     private int dataPoints = 0;
+    
+    // Image capture
+    private ImageCapture imageCapture;
+    private int imagesCaptured = 0;
+    private int captureErrorCount = 0;
+    private boolean lowStorageWarningShown = false;
 
     // Battery receiver
     private BroadcastReceiver batteryReceiver;
@@ -164,7 +187,7 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     }
 
     /**
-     * Setup CameraX preview
+     * Setup CameraX preview with ImageCapture
      */
     private void setupCamera() {
         if (ActivityCompat.checkSelfPermission(requireContext(), 
@@ -180,18 +203,185 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
             try {
                 ProcessCameraProvider cameraProvider = cameraProviderFuture.get();
                 
+                // Preview use case
                 Preview preview = new Preview.Builder().build();
                 preview.setSurfaceProvider(cameraPreview.getSurfaceProvider());
+                
+                // ImageCapture use case with optimized settings
+                imageCapture = new ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .setTargetResolution(new Size(1920, 1080)) // HD resolution
+                    .setJpegQuality(85) // Balance quality and size
+                    .build();
 
                 CameraSelector cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA;
 
                 cameraProvider.unbindAll();
-                cameraProvider.bindToLifecycle(this, cameraSelector, preview);
+                cameraProvider.bindToLifecycle(this, cameraSelector, preview, imageCapture);
+                
+                Log.d(TAG, "Camera setup complete with ImageCapture");
 
             } catch (ExecutionException | InterruptedException e) {
                 Log.e(TAG, "Camera setup failed", e);
             }
         }, ContextCompat.getMainExecutor(requireContext()));
+    }
+    
+    // ==================== Storage Management ====================
+    
+    /**
+     * Check if sufficient storage is available for image capture
+     */
+    private boolean checkStorageAvailability() {
+        try {
+            File storageDir = requireContext().getExternalFilesDir(null);
+            if (storageDir == null) {
+                Log.e(TAG, "External files directory not available");
+                return false;
+            }
+            
+            StatFs stat = new StatFs(storageDir.getPath());
+            long availableBytes = stat.getAvailableBytes();
+            
+            if (availableBytes < MIN_STORAGE_BYTES) {
+                showLowStorageDialog();
+                return false;
+            } else if (availableBytes < WARNING_STORAGE_BYTES && !lowStorageWarningShown) {
+                showStorageWarning();
+                lowStorageWarningShown = true;
+                // Continue but warn user
+            }
+            return true;
+        } catch (Exception e) {
+            Log.e(TAG, "Error checking storage", e);
+            return true; // Proceed if we can't check
+        }
+    }
+    
+    private void showLowStorageDialog() {
+        if (getActivity() == null) return;
+        getActivity().runOnUiThread(() -> {
+            new AlertDialog.Builder(requireContext())
+                .setTitle("Low Storage")
+                .setMessage("Device storage is critically low (< 100MB). Image capture has been paused to prevent data loss. Please free up space.")
+                .setPositiveButton("OK", null)
+                .show();
+        });
+    }
+    
+    private void showStorageWarning() {
+        if (getActivity() == null) return;
+        getActivity().runOnUiThread(() -> {
+            Toast.makeText(requireContext(), 
+                "Warning: Storage running low (< 200MB)", 
+                Toast.LENGTH_LONG).show();
+        });
+    }
+    
+    // ==================== Image Capture ====================
+    
+    /**
+     * Capture and save image with metadata-rich filename
+     */
+    private void captureAndSaveImage(Location location, String surveyId) {
+        if (imageCapture == null) {
+            Log.e(TAG, "ImageCapture not initialized");
+            return;
+        }
+        
+        // Create images directory for this survey
+        File imagesDir = new File(requireContext().getExternalFilesDir(null), 
+            "surveys/" + surveyId + "/images");
+        if (!imagesDir.exists()) {
+            imagesDir.mkdirs();
+        }
+        
+        // Create filename with timestamp and GPS coordinates
+        String filename = String.format(Locale.US, 
+            "img_%d_%.6f_%.6f_%.1fm.jpg",
+            System.currentTimeMillis(),
+            location.getLatitude(),
+            location.getLongitude(),
+            location.getAccuracy()
+        );
+        
+        File photoFile = new File(imagesDir, filename);
+        
+        ImageCapture.OutputFileOptions outputOptions = 
+            new ImageCapture.OutputFileOptions.Builder(photoFile).build();
+        
+        imageCapture.takePicture(outputOptions, 
+            ContextCompat.getMainExecutor(requireContext()),
+            new ImageCapture.OnImageSavedCallback() {
+                @Override
+                public void onImageSaved(@NonNull ImageCapture.OutputFileResults output) {
+                    imagesCaptured++;
+                    surveyManager.incrementImagesCaptured();
+                    
+                    Log.d(TAG, String.format("Image captured: %s (total: %d)", 
+                        filename, imagesCaptured));
+                    
+                    // Vibration feedback
+                    provideCaptureFeedback();
+                    
+                    // Update stats display
+                    updateImageStats();
+                }
+                
+                @Override
+                public void onError(@NonNull ImageCaptureException exception) {
+                    captureErrorCount++;
+                    Log.e(TAG, "Image capture failed: " + exception.getMessage(), exception);
+                    
+                    // Retry for transient errors
+                    if (isTransientError(exception) && captureErrorCount < MAX_RETRY_COUNT) {
+                        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                            captureAndSaveImage(location, surveyId);
+                        }, 1000);
+                    }
+                }
+            });
+    }
+    
+    private boolean isTransientError(ImageCaptureException exception) {
+        // Only retry on transient errors, not permanent ones
+        // Check error message for common transient error indicators
+        String message = exception.getMessage();
+        if (message != null) {
+            String lowerMessage = message.toLowerCase();
+            // Don't retry on storage errors or invalid configuration
+            if (lowerMessage.contains("storage") || 
+                lowerMessage.contains("no space") ||
+                lowerMessage.contains("invalid")) {
+                return false;
+            }
+        }
+        // Retry on camera busy, closed, or other temporary issues
+        return true;
+    }
+    
+    private void provideCaptureFeedback() {
+        try {
+            Vibrator vibrator = (Vibrator) requireContext().getSystemService(Context.VIBRATOR_SERVICE);
+            if (vibrator != null && vibrator.hasVibrator()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(VibrationEffect.createOneShot(50, VibrationEffect.DEFAULT_AMPLITUDE));
+                } else {
+                    vibrator.vibrate(50);
+                }
+            }
+        } catch (Exception e) {
+            // Ignore vibration errors
+        }
+    }
+    
+    private void updateImageStats() {
+        if (getActivity() == null) return;
+        getActivity().runOnUiThread(() -> {
+            // Update the stats display to include image count
+            textIriStats.setText(String.format(Locale.US, 
+                "MAX IRI: %.1f • IMAGES: %d", maxIRI, imagesCaptured));
+        });
     }
 
     /**
@@ -376,6 +566,20 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         if (listener != null) {
             listener.onSurveyComplete(result);
         }
+    }
+    
+    @Override
+    public void onImageCaptureTriggered(Location location, String surveyId) {
+        if (getActivity() == null) return;
+        
+        // Check storage before capturing
+        if (!checkStorageAvailability()) {
+            Log.w(TAG, "Image capture skipped due to low storage");
+            return;
+        }
+        
+        // Capture the image
+        captureAndSaveImage(location, surveyId);
     }
 
     // ==================== Lifecycle ====================

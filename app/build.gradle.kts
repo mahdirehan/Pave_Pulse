@@ -70,11 +70,13 @@ dependencies {
     // Tesseract OCR
     implementation("com.rmtheis:tess-two:9.0.0")
 
+    // WorkManager for background processing
+    implementation("androidx.work:work-runtime:2.9.0")
+
     // Test Dependencies
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.1")
-    implementation("com.github.User:Repo:Tag") // Your dependency
 
 }
 
