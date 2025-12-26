@@ -32,6 +32,7 @@ import java.util.List;
 /**
  * SurveyManager - Handles GPS, Sensor data collection and survey recording.
  * Extracted from MainActivity to support Fragment-based architecture.
+ * Updated with interval-based image capture support.
  */
 public class SurveyManager implements SensorEventListener, LocationListener {
     private static final String TAG = "SurveyManager";
@@ -54,6 +55,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     // State
     private boolean isRecording = false;
     private String currentSurveyName;
+    private String currentSurveyId;
     private long startTime;
     private List<Location> locationPoints = new ArrayList<>();
     
@@ -70,6 +72,16 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     private float currentAccuracy = 0f;
     private double totalDistance = 0.0;
     private Location lastLocation = null;
+    
+    // ==================== Image Capture Settings ====================
+    private static final String PREFS_SURVEY_SETTINGS = "survey_settings";
+    private static final String KEY_CAPTURE_INTERVAL = "capture_interval_meters";
+    private static final float DEFAULT_CAPTURE_INTERVAL = 5.0f;
+    private static final float GPS_ACCURACY_THRESHOLD = 20.0f; // Only use accurate locations
+    
+    private float captureIntervalMeters = DEFAULT_CAPTURE_INTERVAL;
+    private Location lastCaptureLocation = null;
+    private int imagesCaptured = 0;
     
     // IRI calculation
     private float currentIRI = 0f;
@@ -90,6 +102,76 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     
     // Store all eIRI segments for export (matching Python output structure)
     private final List<IRISegment> iriSegments = new ArrayList<>();
+
+    // ==================== Interval Data Recording ====================
+    private final List<IntervalSegment> intervalSegments = new ArrayList<>();
+    
+    // Current interval buffers
+    private long intervalStartTime;
+    private Location intervalStartLocation;
+    private final List<Location> intervalPath = new ArrayList<>();
+    private final List<Float> intervalSpeeds = new ArrayList<>();
+    private final List<Float> intervalVerticalAccels = new ArrayList<>();
+    private final List<Float> intervalHorizontalAccels = new ArrayList<>();
+    private final List<Float> intervalIRIs = new ArrayList<>();
+
+    /**
+     * Represents a detailed data segment for a specific distance interval
+     */
+    public static class IntervalSegment {
+        public final String surveyId;
+        public final String surveyName;
+        public final long startTime;
+        public final long endTime;
+        public final double startLatitude;
+        public final double startLongitude;
+        public final double endLatitude;
+        public final double endLongitude;
+        public final double totalDistance;
+        public final float averageSpeed;
+        public final float maxSpeed;
+        public final float averageVerticalAcceleration;
+        public final float averageHorizontalAcceleration;
+        public final float maxVerticalAcceleration;
+        public final float maxHorizontalAcceleration;
+        public final float averageIRI;
+        public final float maxIRI;
+        public final List<List<Double>> gpsPath;
+        public final List<Float> speeds;
+        public final List<Float> verticalAccelerations;
+        public final List<Float> iriValues;
+
+        public IntervalSegment(String surveyId, String surveyName, long startTime, long endTime,
+                             double startLatitude, double startLongitude, double endLatitude, double endLongitude,
+                             double totalDistance, float averageSpeed, float maxSpeed,
+                             float averageVerticalAcceleration, float averageHorizontalAcceleration,
+                             float maxVerticalAcceleration, float maxHorizontalAcceleration,
+                             float averageIRI, float maxIRI,
+                             List<List<Double>> gpsPath, List<Float> speeds, List<Float> verticalAccelerations,
+                             List<Float> iriValues) {
+            this.surveyId = surveyId;
+            this.surveyName = surveyName;
+            this.startTime = startTime;
+            this.endTime = endTime;
+            this.startLatitude = startLatitude;
+            this.startLongitude = startLongitude;
+            this.endLatitude = endLatitude;
+            this.endLongitude = endLongitude;
+            this.totalDistance = totalDistance;
+            this.averageSpeed = averageSpeed;
+            this.maxSpeed = maxSpeed;
+            this.averageVerticalAcceleration = averageVerticalAcceleration;
+            this.averageHorizontalAcceleration = averageHorizontalAcceleration;
+            this.maxVerticalAcceleration = maxVerticalAcceleration;
+            this.maxHorizontalAcceleration = maxHorizontalAcceleration;
+            this.averageIRI = averageIRI;
+            this.maxIRI = maxIRI;
+            this.gpsPath = gpsPath;
+            this.speeds = speeds;
+            this.verticalAccelerations = verticalAccelerations;
+            this.iriValues = iriValues;
+        }
+    }
     
     /**
      * Represents a single eIRI segment (1 second window)
@@ -128,12 +210,20 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         void onGpsSignalUpdate(int signalStrength); // 0-5
         void onRecordingStateChanged(boolean isRecording);
         void onSurveyComplete(SurveyResult result);
+        
+        /**
+         * Called when distance interval is met and an image should be captured.
+         * @param location The current location with GPS coordinates
+         * @param surveyId The ID of the current survey for organizing images
+         */
+        void onImageCaptureTriggered(Location location, String surveyId);
     }
     
     /**
      * Survey result data class
      */
     public static class SurveyResult {
+        public final String surveyId;
         public final String surveyName;
         public final long duration; // seconds
         public final double distance; // km
@@ -142,10 +232,13 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         public final float maxIRI;
         public final int dataPoints;
         public final List<Location> locationPoints;
+        public final List<IntervalSegment> intervalSegments;
         
-        public SurveyResult(String surveyName, long duration, double distance, 
+        public SurveyResult(String surveyId, String surveyName, long duration, double distance, 
                           float avgSpeed, float avgIRI, float maxIRI, 
-                          int dataPoints, List<Location> locationPoints) {
+                          int dataPoints, List<Location> locationPoints,
+                          List<IntervalSegment> intervalSegments) {
+            this.surveyId = surveyId;
             this.surveyName = surveyName;
             this.duration = duration;
             this.distance = distance;
@@ -154,6 +247,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             this.maxIRI = maxIRI;
             this.dataPoints = dataPoints;
             this.locationPoints = locationPoints;
+            this.intervalSegments = intervalSegments;
         }
     }
     
@@ -267,6 +361,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
      */
     public void startSurvey(String surveyName) {
         this.currentSurveyName = surveyName;
+        this.currentSurveyId = "survey_" + System.currentTimeMillis();
         this.isRecording = true;
         this.startTime = System.currentTimeMillis();
         this.locationPoints.clear();
@@ -282,6 +377,24 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         this.iriSegments.clear();
         this.windowStartTime = System.currentTimeMillis();
         
+        // Reset Interval buffers
+        this.intervalSegments.clear();
+        this.intervalPath.clear();
+        this.intervalSpeeds.clear();
+        this.intervalVerticalAccels.clear();
+        this.intervalHorizontalAccels.clear();
+        this.intervalIRIs.clear();
+        this.intervalStartTime = System.currentTimeMillis();
+        this.intervalStartLocation = null; // Will be set on first location update
+        
+        // Load capture interval from settings
+        SharedPreferences surveyPrefs = context.getSharedPreferences(PREFS_SURVEY_SETTINGS, Context.MODE_PRIVATE);
+        this.captureIntervalMeters = surveyPrefs.getFloat(KEY_CAPTURE_INTERVAL, DEFAULT_CAPTURE_INTERVAL);
+        this.lastCaptureLocation = null;
+        this.imagesCaptured = 0;
+        
+        Log.d(TAG, "Image capture interval set to: " + captureIntervalMeters + " meters");
+        
         // Start collecting data
         startLocationUpdates();
         registerSensors();
@@ -290,7 +403,28 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             listener.onRecordingStateChanged(true);
         }
         
-        Log.d(TAG, "Survey started: " + surveyName);
+        Log.d(TAG, "Survey started: " + surveyName + " (ID: " + currentSurveyId + ")");
+    }
+    
+    /**
+     * Get current survey ID
+     */
+    public String getCurrentSurveyId() {
+        return currentSurveyId;
+    }
+    
+    /**
+     * Get number of images captured in current survey
+     */
+    public int getImagesCaptured() {
+        return imagesCaptured;
+    }
+    
+    /**
+     * Increment images captured count (called by fragment after successful capture)
+     */
+    public void incrementImagesCaptured() {
+        imagesCaptured++;
     }
     
     /**
@@ -312,6 +446,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         float avgSpeed = duration > 0 ? (float) (totalDistance / (duration / 3600.0)) : 0f;
         
         SurveyResult result = new SurveyResult(
+            currentSurveyId,
             currentSurveyName,
             duration,
             totalDistance,
@@ -319,7 +454,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             avgIRI,
             maxIRI,
             dataPoints,
-            new ArrayList<>(locationPoints)
+            new ArrayList<>(locationPoints),
+            new ArrayList<>(intervalSegments)
         );
         
         if (listener != null) {
@@ -458,6 +594,9 @@ public class SurveyManager implements SensorEventListener, LocationListener {
                 maxIRI = windowIRI;
             }
             
+            // Add to interval buffer
+            intervalIRIs.add(windowIRI);
+            
             // Store segment with GPS coordinates
             IRISegment segment = new IRISegment(
                 iriSegments.size(),
@@ -476,7 +615,9 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         if (listener != null) {
             final float iri = currentIRI;
             mainHandler.post(() -> {
-                listener.onIRIUpdate(iri, getIRIStatus(iri));
+                if (listener != null) {
+                    listener.onIRIUpdate(iri, getIRIStatus(iri));
+                }
             });
         }
         
@@ -544,6 +685,12 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         if (smoothedVerticalAccel > 20f) smoothedVerticalAccel = 20f;
         if (smoothedHorizontalAccel > 20f) smoothedHorizontalAccel = 20f;
         
+        // Collect data for current interval
+        if (isRecording) {
+            intervalVerticalAccels.add(smoothedVerticalAccel);
+            intervalHorizontalAccels.add(smoothedHorizontalAccel);
+        }
+        
         // ==================== Windowed eIRI Calculation ====================
         // Initialize window start time if needed
         if (windowStartTime == 0) {
@@ -563,7 +710,9 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         // Notify listener with acceleration updates (for HUD display)
         if (listener != null) {
             mainHandler.post(() -> {
-                listener.onAccelerationUpdate(smoothedVerticalAccel, smoothedHorizontalAccel);
+                if (listener != null) {
+                    listener.onAccelerationUpdate(smoothedVerticalAccel, smoothedHorizontalAccel);
+                }
                 // Note: IRI updates are now sent from processIRIWindow() every 1 second
             });
         }
@@ -604,6 +753,22 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         // Store location point during recording
         if (isRecording) {
             locationPoints.add(location);
+            
+            // Interval tracking
+            if (intervalStartLocation == null) {
+                intervalStartLocation = location;
+            }
+            intervalPath.add(location);
+            intervalSpeeds.add(currentSpeed);
+        }
+        
+        // ==================== Image Capture Logic ====================
+        // Only trigger capture if:
+        // 1. Recording is active
+        // 2. GPS accuracy is good (< 20m)
+        // 3. Distance threshold is met
+        if (isRecording && currentAccuracy < GPS_ACCURACY_THRESHOLD) {
+            checkAndTriggerImageCapture(location);
         }
         
         lastLocation = location;
@@ -622,10 +787,136 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             final double distance = totalDistance;
             final int signal = signalStrength;
             mainHandler.post(() -> {
-                listener.onSpeedUpdate(speed);
-                listener.onLocationUpdate(currentLatitude, currentLongitude, currentAccuracy);
-                listener.onDistanceUpdate(distance);
-                listener.onGpsSignalUpdate(signal);
+                if (listener != null) {
+                    listener.onSpeedUpdate(speed);
+                    listener.onLocationUpdate(currentLatitude, currentLongitude, currentAccuracy);
+                    listener.onDistanceUpdate(distance);
+                    listener.onGpsSignalUpdate(signal);
+                }
+            });
+        }
+    }
+    
+    /**
+     * Check if distance threshold is met and trigger image capture
+     */
+    private void checkAndTriggerImageCapture(Location location) {
+        if (lastCaptureLocation == null) {
+            // First location - set as capture point and trigger first capture
+            lastCaptureLocation = location;
+            intervalStartLocation = location; // Ensure start location is set
+            intervalStartTime = System.currentTimeMillis();
+            
+            triggerImageCapture(location);
+            Log.d(TAG, "Initial capture location set");
+            return;
+        }
+        
+        float distanceSinceLastCapture = lastCaptureLocation.distanceTo(location);
+        
+        if (distanceSinceLastCapture >= captureIntervalMeters) {
+            // 1. Record the interval data BEFORE resetting for the next one
+            recordIntervalSegment(location, distanceSinceLastCapture);
+            
+            triggerImageCapture(location);
+            lastCaptureLocation = location;
+            Log.d(TAG, String.format("Capture triggered at %.2fm distance (interval: %.0fm)", 
+                distanceSinceLastCapture, captureIntervalMeters));
+        }
+    }
+
+    private void recordIntervalSegment(Location endLocation, float distanceMeters) {
+        if (intervalStartLocation == null) return;
+
+        // Calculate stats for this interval
+        float sumSpeed = 0f;
+        float maxSpeed = 0f;
+        for (float s : intervalSpeeds) {
+            sumSpeed += s;
+            if (s > maxSpeed) maxSpeed = s;
+        }
+        float avgSpeed = intervalSpeeds.isEmpty() ? 0f : sumSpeed / intervalSpeeds.size();
+
+        float sumVert = 0f;
+        float maxVert = 0f;
+        for (float v : intervalVerticalAccels) {
+            sumVert += v;
+            if (v > maxVert) maxVert = v;
+        }
+        float avgVert = intervalVerticalAccels.isEmpty() ? 0f : sumVert / intervalVerticalAccels.size();
+
+        float sumHoriz = 0f;
+        float maxHoriz = 0f;
+        for (float h : intervalHorizontalAccels) {
+            sumHoriz += h;
+            if (h > maxHoriz) maxHoriz = h;
+        }
+        float avgHoriz = intervalHorizontalAccels.isEmpty() ? 0f : sumHoriz / intervalHorizontalAccels.size();
+        
+        float sumIRI = 0f;
+        float maxIRIVal = 0f;
+        for (float iri : intervalIRIs) {
+            sumIRI += iri;
+            if (iri > maxIRIVal) maxIRIVal = iri;
+        }
+        float avgIRI = intervalIRIs.isEmpty() ? 0f : sumIRI / intervalIRIs.size();
+
+        // Convert path to list of lists [lat, lng]
+        List<List<Double>> pathList = new ArrayList<>();
+        for (Location loc : intervalPath) {
+            List<Double> point = new ArrayList<>();
+            point.add(loc.getLatitude());
+            point.add(loc.getLongitude());
+            pathList.add(point);
+        }
+
+        // Create segment
+        IntervalSegment segment = new IntervalSegment(
+            currentSurveyId,
+            currentSurveyName,
+            intervalStartTime,
+            System.currentTimeMillis(),
+            intervalStartLocation.getLatitude(),
+            intervalStartLocation.getLongitude(),
+            endLocation.getLatitude(),
+            endLocation.getLongitude(),
+            distanceMeters,
+            avgSpeed,
+            maxSpeed,
+            avgVert,
+            avgHoriz,
+            maxVert,
+            maxHoriz,
+            avgIRI,
+            maxIRIVal,
+            pathList,
+            new ArrayList<>(intervalSpeeds),
+            new ArrayList<>(intervalVerticalAccels),
+            new ArrayList<>(intervalIRIs)
+        );
+
+        intervalSegments.add(segment);
+
+        // Reset buffers for next interval
+        intervalStartLocation = endLocation;
+        intervalStartTime = System.currentTimeMillis();
+        intervalPath.clear();
+        intervalPath.add(endLocation); // Start next path with current point
+        intervalSpeeds.clear();
+        intervalVerticalAccels.clear();
+        intervalHorizontalAccels.clear();
+        intervalIRIs.clear();
+    }
+    
+    /**
+     * Trigger image capture via listener
+     */
+    private void triggerImageCapture(Location location) {
+        if (listener != null) {
+            mainHandler.post(() -> {
+                if (listener != null) {
+                    listener.onImageCaptureTriggered(location, currentSurveyId);
+                }
             });
         }
     }
