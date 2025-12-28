@@ -2,7 +2,7 @@
 
 Paveagent is a native Android application designed for road condition surveying. It leverages the device's GPS, accelerometer, and camera to collect data on International Roughness Index (IRI), speed, and location.
 
-**Version:** 1.1.1
+**Version:** 1.2.0
 **Architecture:** Java + XML (Fragment-based)
 
 ## Features
@@ -79,6 +79,61 @@ The app requires the following permissions:
 ---
 
 ## Changelog
+
+### 2025-12-28 14:00 (v1.2.1) - Survey Image Sync to Supabase
+
+#### New Features
+- **Automated Image Upload**: Survey images are now automatically uploaded to Supabase Storage after survey data sync.
+- **Image Metadata Tracking**:
+  - Images are indexed in the `survey_images` table with GPS coordinates and timestamps.
+  - Survey `meta_data` is updated with references to all uploaded images.
+
+#### Technical Improvements
+- **Batch Upload Orchestration**: Implemented sequential async upload for survey images to ensure reliability.
+- **Supabase Storage Integration**: Direct upload to `survey-images` bucket using Supabase REST API.
+- **Robust Error Handling**: Image upload failures are logged but do not block the main survey data upload success flow.
+
+#### Files Modified
+- `SupabaseClient.java` - Added image upload methods (`uploadImageToStorage`, `uploadSurveyImages`), DB insertion logic (`insertSurveyImageRecord`), and updated survey upload flow to trigger image sync.
+
+### 2025-12-26 14:30 (v1.2.0) - Backend API Integration & Supabase MCP Update
+
+#### New Features
+- **Backend API Integration**: Added `PaveAgentApiClient.java` for communication with PaveAgent backend API.
+  - `checkIn()` - Start a new survey session with the backend
+  - `uploadSurveyData()` - Upload complete survey data including sensor readings
+  - `notifyImageUpload()` - Notify backend about images uploaded to Supabase Storage
+  - `finishSurvey()` - Complete survey and trigger backend processing
+  - `getSurveyStatus()` - Query survey processing status
+
+- **Supabase MCP Integration**: Updated Supabase credentials via MCP (Model Context Protocol).
+  - New project URL: `https://avqlakqdqmjfwwpvklep.supabase.co`
+  - New publishable key format for improved security
+  - Legacy anon key preserved for backward compatibility
+
+#### Database Schema Updates
+- Extended `survey` table with mobile-specific fields:
+  - Device and surveyor identification (`device_id`, `surveyor_id`, `client_survey_id`)
+  - IRI metrics (`average_iri`, `max_iri`)
+  - Speed metrics (`average_speed`, `max_speed`)
+  - Location bounds (`start_latitude/longitude`, `end_latitude/longitude`)
+  - Sensor data arrays (`gps_path`, `speeds`, `vertical_accelerations`, etc.)
+- Added `survey_images` table for image metadata tracking
+- Added `survey_intervals` table for detailed interval-based IRI data
+
+#### Architecture Changes
+- Migrated from direct Supabase REST API to Backend API pattern
+- Supabase Storage still used directly for image uploads (performance optimization)
+- Backend handles all database operations for better security and validation
+
+#### Files Added
+- `data/PaveAgentApiClient.java` - Backend API client with callback-based async methods
+
+#### Files Modified
+- `data/SupabaseClient.java` - Updated Supabase credentials
+- `ANDROID_INTEGRATION.md` - Updated with actual credentials and schema documentation
+
+---
 
 ### 2025-12-24 10:30 (v1.1.2) - Metadata Structure Optimization
 

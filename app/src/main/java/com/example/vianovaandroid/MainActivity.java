@@ -282,8 +282,12 @@ public class MainActivity extends AppCompatActivity
                 survey.distance = result.distance;
                 survey.averageSpeed = result.avgSpeed;
                 
-                SurveyDatabase.getInstance(this).surveyDao().insert(survey);
-                Log.d(TAG, "Survey saved to database: " + survey.id);
+                try {
+                    SurveyDatabase.getInstance(this).surveyDao().insert(survey);
+                    Log.d(TAG, "Survey saved to database: " + survey.id);
+                } catch (android.database.sqlite.SQLiteConstraintException e) {
+                    Log.w(TAG, "Survey already exists in database: " + survey.id);
+                }
 
                 // 2. Save to JSON file (Required for SurveyHistoryActivity)
                 File surveysDir = new File(getExternalFilesDir(null), "surveys");

@@ -36,6 +36,7 @@ import androidx.work.OneTimeWorkRequest;
 import androidx.work.WorkInfo;
 import androidx.work.WorkManager;
 
+import com.example.vianovaandroid.data.GpsPoint;
 import com.example.vianovaandroid.data.SupabaseClient;
 import com.example.vianovaandroid.data.SurveyData;
 import com.example.vianovaandroid.worker.ImageZipWorker;
@@ -235,12 +236,12 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                         Log.d(TAG, "Found metadata file: " + metadataFile.getAbsolutePath());
                         try {
                             StringBuilder content = new StringBuilder();
-                            BufferedReader reader = new BufferedReader(new FileReader(metadataFile));
-                            String line;
-                            while ((line = reader.readLine()) != null) {
-                                content.append(line);
+                            try (BufferedReader reader = new BufferedReader(new FileReader(metadataFile))) {
+                                String line;
+                                while ((line = reader.readLine()) != null) {
+                                    content.append(line);
+                                }
                             }
-                            reader.close();
 
                             Log.d(TAG, "Parsing metadata for survey: " + surveyDir.getName());
                             JSONObject metadata = new JSONObject(content.toString());
@@ -251,25 +252,151 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                             
                             // Parse startTime - handle both string format and long format for backward compatibility
                             String startTimeStr = metadata.getString("startTime");
-                            Date startTime;
+                            Date startTime = null;
+
+                            // 1. Try ISO 8601 (Current format)
                             try {
-                                // Try to parse as long (milliseconds) first for backward compatibility
-                                long startTimeMs = Long.parseLong(startTimeStr);
-                                startTime = new Date(startTimeMs);
-                            } catch (NumberFormatException e) {
-                                // If not a number, try to parse as formatted string
+                                SimpleDateFormat isoFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+                                isoFormat.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+                                startTime = isoFormat.parse(startTimeStr);
+                            } catch (Exception e1) {
+                                // 2. Try Long (Legacy)
                                 try {
-                                    SimpleDateFormat timeFormat = new SimpleDateFormat("MMM dd, yyyy h:mm:ss a", Locale.US);
-                                    startTime = timeFormat.parse(startTimeStr);
-                                } catch (Exception parseException) {
-                                    Log.e(TAG, "Error parsing startTime: " + startTimeStr, parseException);
-                                    startTime = new Date(); // Use current time as fallback
+                                    long startTimeMs = Long.parseLong(startTimeStr);
+                                    startTime = new Date(startTimeMs);
+                                } catch (NumberFormatException e2) {
+                                    // 3. Try legacy string format
+                                    try {
+                                        SimpleDateFormat timeFormat = new SimpleDateFormat("MMM dd, yyyy h:mm:ss a", Locale.US);
+                                        startTime = timeFormat.parse(startTimeStr);
+                                    } catch (Exception e3) {
+                                        Log.e(TAG, "Error parsing startTime: " + startTimeStr);
+                                        startTime = new Date(); // Use current time as fallback
+                                    }
                                 }
                             }
                             survey.setStartTime(startTime);
                             
-                            survey.setAverageSpeed((float) metadata.getDouble("averageSpeed"));
-                            survey.setAverageVerticalAcceleration((float) metadata.getDouble("averageVerticalAcceleration"));
+                            // Parse additional metrics
+                            if (metadata.has("distanceKm")) {
+                                survey.setTotalDistance(metadata.getDouble("distanceKm"));
+                            }
+                            
+                            // Initialize lists
+                            List<GpsPoint> allGpsPoints = new ArrayList<>();
+                            List<Float> allSpeeds = new ArrayList<>();
+                            List<Float> allVertAccels = new ArrayList<>();
+                            List<Float> allHorizAccels = new ArrayList<>();
+                            
+                            // Parse intervals if available
+                            if (metadata.has("intervals")) {
+                                JSONArray intervals = metadata.getJSONArray("intervals");
+                                for (int i = 0; i < intervals.length(); i++) {
+                                    JSONObject interval = intervals.getJSONObject(i);
+                                    
+                                    // Parse GPS Path
+                                    if (interval.has("gpsPath")) {
+                                        JSONArray gpsArr = interval.getJSONArray("gpsPath");
+                                        for (int j = 0; j < gpsArr.length(); j++) {
+                                            JSONArray point = gpsArr.getJSONArray(j);
+                                            if (point.length() >= 2) {
+                                                // Create GpsPoint (using 0 for altitude/timestamp as they aren't preserved in basic metadata)
+                                                // Ideally timestamps could be interpolated from interval start/end
+                                                allGpsPoints.add(new GpsPoint(
+                                                    point.getDouble(0), // Lat
+                                                    point.getDouble(1), // Lng
+                                                    0.0,                // Altitude
+                                                    0                   // Timestamp
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    
+                                    // Parse Speeds
+                                    if (interval.has("speeds")) {
+                                        JSONArray speedsArr = interval.getJSONArray("speeds");
+                                        for (int j = 0; j < speedsArr.length(); j++) {
+                                            allSpeeds.add((float) speedsArr.getDouble(j));
+                                        }
+                                    }
+                                    
+                                    // Parse Accelerations
+                                    if (interval.has("verticalAccelerations")) {
+                                        JSONArray vertArr = interval.getJSONArray("verticalAccelerations");
+                                        for (int j = 0; j < vertArr.length(); j++) {
+                                            allVertAccels.add((float) vertArr.getDouble(j));
+                                        }
+                                    }
+                                    
+                                    // Horizontal accelerations might not be in older files, but check if we add them
+                                    // Note: MainActivity saves "verticalAccelerations" but seemingly not "horizontalAccelerations" in the arrays section?
+                                    // Checking MainActivity again... it saves "iriValues", "verticalAccelerations", "speeds".
+                                    // It does NOT save horizontal accelerations array in the interval object!
+                                    // Only average/max stats.
+                                }
+                            }
+                            
+                            survey.setGpsPath(allGpsPoints);
+                            survey.setSpeeds(allSpeeds);
+                            survey.setVerticalAccelerations(allVertAccels);
+                            // horizontal accelerations are missing from JSON arrays in MainActivity, so we leave empty or estimated
+                            survey.setHorizontalAccelerations(allHorizAccels);
+
+                            // Set Start/End coordinates from GPS path if available
+                            if (!allGpsPoints.isEmpty()) {
+                                GpsPoint start = allGpsPoints.get(0);
+                                survey.setStartLatitude(start.getLatitude());
+                                survey.setStartLongitude(start.getLongitude());
+                                
+                                GpsPoint end = allGpsPoints.get(allGpsPoints.size() - 1);
+                                survey.setEndLatitude(end.getLatitude());
+                                survey.setEndLongitude(end.getLongitude());
+                            } else {
+                                // Fallback to interval bounds if gps path parsing failed but bounds exist
+                                if (metadata.has("intervals")) {
+                                    JSONArray intervals = metadata.getJSONArray("intervals");
+                                    if (intervals.length() > 0) {
+                                        JSONObject first = intervals.getJSONObject(0);
+                                        if (first.has("startLatitude")) survey.setStartLatitude(first.getDouble("startLatitude"));
+                                        if (first.has("startLongitude")) survey.setStartLongitude(first.getDouble("startLongitude"));
+                                        
+                                        JSONObject last = intervals.getJSONObject(intervals.length() - 1);
+                                        if (last.has("endLatitude")) survey.setEndLatitude(last.getDouble("endLatitude"));
+                                        if (last.has("endLongitude")) survey.setEndLongitude(last.getDouble("endLongitude"));
+                                    }
+                                }
+                            }
+
+                            // Handle field name variations (averageSpeed vs averageSpeedKmh)
+                            if (metadata.has("averageSpeed")) {
+                                survey.setAverageSpeed((float) metadata.getDouble("averageSpeed"));
+                            } else if (metadata.has("averageSpeedKmh")) {
+                                survey.setAverageSpeed((float) metadata.getDouble("averageSpeedKmh"));
+                            }
+
+                            // Handle field name variations (averageVerticalAcceleration vs averageVerticalAccelerationMss)
+                            if (metadata.has("averageVerticalAcceleration")) {
+                                survey.setAverageVerticalAcceleration((float) metadata.getDouble("averageVerticalAcceleration"));
+                            } else if (metadata.has("averageVerticalAccelerationMss")) {
+                                survey.setAverageVerticalAcceleration((float) metadata.getDouble("averageVerticalAccelerationMss"));
+                            }
+                            
+                            // Calculate average horizontal acceleration from intervals if not in root
+                            if (metadata.has("intervals")) {
+                                JSONArray intervals = metadata.getJSONArray("intervals");
+                                double sumHoriz = 0;
+                                int count = 0;
+                                for (int i = 0; i < intervals.length(); i++) {
+                                    JSONObject interval = intervals.getJSONObject(i);
+                                    if (interval.has("averageHorizontalAccelerationMss")) {
+                                        sumHoriz += interval.getDouble("averageHorizontalAccelerationMss");
+                                        count++;
+                                    }
+                                }
+                                if (count > 0) {
+                                    survey.setAverageHorizontalAcceleration(sumHoriz / count);
+                                }
+                            }
                             
                             surveys.add(survey);
                             Log.d(TAG, "Successfully loaded survey: " + survey.getSurveyName() + " (ID: " + survey.getSurveyId() + ")");
