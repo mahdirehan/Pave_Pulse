@@ -192,8 +192,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         }
     }
     
-    // Listener
-    private SurveyDataListener listener;
+    // Listener - Marked as volatile for thread safety
+    private volatile SurveyDataListener listener;
     
     // Handler for UI updates
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -359,7 +359,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     /**
      * Start a new survey
      */
-    public void startSurvey(String surveyName) {
+    public synchronized void startSurvey(String surveyName) {
         this.currentSurveyName = surveyName;
         this.currentSurveyId = "survey_" + System.currentTimeMillis();
         this.isRecording = true;
@@ -399,8 +399,10 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         startLocationUpdates();
         registerSensors();
         
-        if (listener != null) {
-            listener.onRecordingStateChanged(true);
+        // Safe listener capture
+        final SurveyDataListener currentListener = this.listener;
+        if (currentListener != null) {
+            currentListener.onRecordingStateChanged(true);
         }
         
         Log.d(TAG, "Survey started: " + surveyName + " (ID: " + currentSurveyId + ")");
@@ -430,7 +432,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     /**
      * Stop current survey and return results
      */
-    public SurveyResult stopSurvey() {
+    public synchronized SurveyResult stopSurvey() {
         if (!isRecording) {
             return null;
         }
@@ -458,9 +460,11 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             new ArrayList<>(intervalSegments)
         );
         
-        if (listener != null) {
-            listener.onRecordingStateChanged(false);
-            listener.onSurveyComplete(result);
+        // Safe listener capture
+        final SurveyDataListener currentListener = this.listener;
+        if (currentListener != null) {
+            currentListener.onRecordingStateChanged(false);
+            currentListener.onSurveyComplete(result);
         }
         
         Log.d(TAG, "Survey stopped: " + currentSurveyName + 
@@ -612,12 +616,16 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         }
         
         // Notify listener with new IRI value
-        if (listener != null) {
+        // Safe listener capture for thread safety
+        final SurveyDataListener currentListener = this.listener;
+        
+        if (currentListener != null) {
             final float iri = currentIRI;
             mainHandler.post(() -> {
-                if (listener != null) {
-                    listener.onIRIUpdate(iri, getIRIStatus(iri));
-                }
+                // Use captured currentListener which is guaranteed non-null if we got here?
+                // Actually if we entered the if, currentListener is not null.
+                // However, the lambda executes later. currentListener is final and captured, so it remains non-null.
+                currentListener.onIRIUpdate(iri, getIRIStatus(iri));
             });
         }
         
@@ -708,12 +716,13 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         }
         
         // Notify listener with acceleration updates (for HUD display)
-        if (listener != null) {
+        // Safe listener capture pattern
+        final SurveyDataListener currentListener = this.listener;
+        
+        if (currentListener != null) {
             mainHandler.post(() -> {
-                if (listener != null) {
-                    listener.onAccelerationUpdate(smoothedVerticalAccel, smoothedHorizontalAccel);
-                }
-                // Note: IRI updates are now sent from processIRIWindow() every 1 second
+                // Use captured variable - safe from NPE even if this.listener becomes null
+                currentListener.onAccelerationUpdate(smoothedVerticalAccel, smoothedHorizontalAccel);
             });
         }
     }
@@ -782,17 +791,18 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         else signalStrength = 1;
         
         // Notify listener
-        if (listener != null) {
+        // Safe listener capture
+        final SurveyDataListener currentListener = this.listener;
+        
+        if (currentListener != null) {
             final float speed = currentSpeed;
             final double distance = totalDistance;
             final int signal = signalStrength;
             mainHandler.post(() -> {
-                if (listener != null) {
-                    listener.onSpeedUpdate(speed);
-                    listener.onLocationUpdate(currentLatitude, currentLongitude, currentAccuracy);
-                    listener.onDistanceUpdate(distance);
-                    listener.onGpsSignalUpdate(signal);
-                }
+                currentListener.onSpeedUpdate(speed);
+                currentListener.onLocationUpdate(currentLatitude, currentLongitude, currentAccuracy);
+                currentListener.onDistanceUpdate(distance);
+                currentListener.onGpsSignalUpdate(signal);
             });
         }
     }
@@ -912,11 +922,12 @@ public class SurveyManager implements SensorEventListener, LocationListener {
      * Trigger image capture via listener
      */
     private void triggerImageCapture(Location location) {
-        if (listener != null) {
+        // Safe listener capture
+        final SurveyDataListener currentListener = this.listener;
+        if (currentListener != null) {
             mainHandler.post(() -> {
-                if (listener != null) {
-                    listener.onImageCaptureTriggered(location, currentSurveyId);
-                }
+                // Use captured variable
+                currentListener.onImageCaptureTriggered(location, currentSurveyId);
             });
         }
     }
@@ -934,4 +945,3 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         Log.d(TAG, "Location provider disabled: " + provider);
     }
 }
-
