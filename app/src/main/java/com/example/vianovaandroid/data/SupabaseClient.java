@@ -193,6 +193,34 @@ public class SupabaseClient {
             metaData.put("surveyor_id", "e2e_tester"); // Fixed value as per request example
             
             jsonData.put("meta_data", metaData);
+
+            // ---------------------------------------------------------
+            // Push the entire metadata.json file "as it is" to json_metadata
+            // ---------------------------------------------------------
+            try {
+                File surveyDir = new File(context.getExternalFilesDir(null), "surveys/" + surveyData.getSurveyId());
+                File metadataFile = new File(surveyDir, "metadata.json");
+
+                if (metadataFile.exists()) {
+                    // Read file to string
+                    java.io.FileInputStream fis = new java.io.FileInputStream(metadataFile);
+                    byte[] buffer = new byte[fis.available()];
+                    fis.read(buffer);
+                    fis.close();
+                    String jsonString = new String(buffer, "UTF-8");
+                    
+                    // Parse as JSONObject and add to payload
+                    JSONObject fullMetadata = new JSONObject(jsonString);
+                    jsonData.put("json_metadata", fullMetadata);
+                    Log.d(TAG, "Attached metadata.json to json_metadata field");
+                } else {
+                    Log.w(TAG, "metadata.json not found for survey: " + surveyData.getSurveyId());
+                    jsonData.put("json_metadata", new JSONObject()); 
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Error reading metadata.json", e);
+                jsonData.put("json_metadata", new JSONObject());
+            }
             
             // Location data
             jsonData.put("start_latitude", surveyData.getStartLatitude());
@@ -353,6 +381,34 @@ public class SupabaseClient {
                 metaData.put("surveyor_id", "e2e_tester");
                 
                 jsonData.put("meta_data", metaData);
+
+                // ---------------------------------------------------------
+                // Push the entire metadata.json file "as it is" to json_metadata
+                // ---------------------------------------------------------
+                try {
+                    File surveyDir = new File(context.getExternalFilesDir(null), "surveys/" + surveyData.getSurveyId());
+                    File metadataFile = new File(surveyDir, "metadata.json");
+
+                    if (metadataFile.exists()) {
+                        // Read file to string
+                        java.io.FileInputStream fis = new java.io.FileInputStream(metadataFile);
+                        byte[] buffer = new byte[fis.available()];
+                        fis.read(buffer);
+                        fis.close();
+                        String jsonString = new String(buffer, "UTF-8");
+                        
+                        // Parse as JSONObject and add to payload
+                        JSONObject fullMetadata = new JSONObject(jsonString);
+                        jsonData.put("json_metadata", fullMetadata);
+                        Log.d(TAG, "Attached metadata.json to json_metadata field (Auth)");
+                    } else {
+                        Log.w(TAG, "metadata.json not found for survey: " + surveyData.getSurveyId());
+                        jsonData.put("json_metadata", new JSONObject()); 
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "Error reading metadata.json", e);
+                    jsonData.put("json_metadata", new JSONObject());
+                }
                 
                 // Location data
                 jsonData.put("start_latitude", surveyData.getStartLatitude());
