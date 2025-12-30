@@ -54,6 +54,9 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     
     // State
     private boolean isRecording = false;
+    private boolean isPaused = false;
+    private long pauseStartTime = 0;
+    private long totalPausedTime = 0;
     private String currentSurveyName;
     private String currentSurveyId;
     private long startTime;
@@ -363,7 +366,10 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         this.currentSurveyName = surveyName;
         this.currentSurveyId = "survey_" + System.currentTimeMillis();
         this.isRecording = true;
+        this.isPaused = false;
         this.startTime = System.currentTimeMillis();
+        this.totalPausedTime = 0;
+        this.pauseStartTime = 0;
         this.locationPoints.clear();
         this.totalDistance = 0.0;
         this.iriSum = 0f;
@@ -443,7 +449,18 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         }
         
         isRecording = false;
-        long duration = (System.currentTimeMillis() - startTime) / 1000;
+        isPaused = false;
+        
+        long currentTime = System.currentTimeMillis();
+        // If we were paused, we shouldn't add the paused duration since pauseStartTime
+        if (pauseStartTime > 0) {
+             totalPausedTime += (currentTime - pauseStartTime);
+             pauseStartTime = 0;
+        }
+
+        long duration = (currentTime - startTime - totalPausedTime) / 1000;
+        if (duration < 0) duration = 0;
+        
         float avgIRI = dataPoints > 0 ? iriSum / dataPoints : 0f;
         float avgSpeed = duration > 0 ? (float) (totalDistance / (duration / 3600.0)) : 0f;
         
@@ -481,13 +498,62 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     public boolean isRecording() {
         return isRecording;
     }
+
+    /**
+     * Check if currently paused
+     */
+    public boolean isPaused() {
+        return isPaused;
+    }
+
+    /**
+     * Pause the survey
+     */
+    public void pauseSurvey() {
+        if (isRecording && !isPaused) {
+            isPaused = true;
+            pauseStartTime = System.currentTimeMillis();
+            Log.d(TAG, "Survey paused");
+        }
+    }
+
+    /**
+     * Resume the survey
+     */
+    public void resumeSurvey() {
+        if (isRecording && isPaused) {
+            isPaused = false;
+            totalPausedTime += (System.currentTimeMillis() - pauseStartTime);
+            pauseStartTime = 0;
+            
+            // We do NOT reset windowStartTime here because the user might want continuous reading logic,
+            // or we might want to start a new window. For eIRI, keeping the window going but ignoring data
+            // during pause is effectively handled by processIRIWindow checks, but the time check 
+            // `currentTime - windowStartTime >= IRI_WINDOW_SIZE_MS` will likely be true immediately 
+            // on resume if pause was long. This means one window might be a mix of pre-pause and post-pause
+            // if we don't reset. Resetting windowStartTime ensures a fresh 1-second window starts.
+            windowStartTime = System.currentTimeMillis();
+            verticalAccelBuffer.clear(); // Clear old partial buffer
+            
+            Log.d(TAG, "Survey resumed");
+        }
+    }
     
     /**
      * Get current survey duration in seconds
      */
     public long getCurrentDuration() {
         if (!isRecording) return 0;
-        return (System.currentTimeMillis() - startTime) / 1000;
+        
+        long currentTime = System.currentTimeMillis();
+        long pausedDuration = totalPausedTime;
+        
+        if (isPaused && pauseStartTime > 0) {
+            pausedDuration += (currentTime - pauseStartTime);
+        }
+        
+        long duration = (currentTime - startTime - pausedDuration) / 1000;
+        return duration < 0 ? 0 : duration;
     }
     
     /**
@@ -591,7 +657,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         currentIRI = windowIRI;
         
         // Update statistics
-        if (isRecording) {
+        if (isRecording && !isPaused) {
             iriSum += windowIRI;
             dataPoints++;
             if (windowIRI > maxIRI) {
@@ -694,7 +760,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         if (smoothedHorizontalAccel > 20f) smoothedHorizontalAccel = 20f;
         
         // Collect data for current interval
-        if (isRecording) {
+        if (isRecording && !isPaused) {
             intervalVerticalAccels.add(smoothedVerticalAccel);
             intervalHorizontalAccels.add(smoothedHorizontalAccel);
         }
@@ -752,7 +818,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         }
         
         // Distance calculation
-        if (isRecording && lastLocation != null) {
+        if (isRecording && !isPaused && lastLocation != null) {
             float segmentDistance = lastLocation.distanceTo(location) / 1000f; // km
             if (segmentDistance < 1f) { // Ignore GPS errors (>1km jump)
                 totalDistance += segmentDistance;
@@ -760,7 +826,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         }
         
         // Store location point during recording
-        if (isRecording) {
+        if (isRecording && !isPaused) {
             locationPoints.add(location);
             
             // Interval tracking
@@ -776,7 +842,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         // 1. Recording is active
         // 2. GPS accuracy is good (< 20m)
         // 3. Distance threshold is met
-        if (isRecording && currentAccuracy < GPS_ACCURACY_THRESHOLD) {
+        if (isRecording && !isPaused && currentAccuracy < GPS_ACCURACY_THRESHOLD) {
             checkAndTriggerImageCapture(location);
         }
         
