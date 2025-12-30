@@ -80,6 +80,24 @@ The app requires the following permissions:
 
 ## Changelog
 
+### 2025-12-29 14:00 (v1.2.2) - Survey Pause/Resume
+#### New Features
+- **Pause/Resume Functionality**: Users can now pause an active survey and resume it later.
+  - Added "Pause" button to the active survey HUD.
+  - Pausing stops data recording and image capture but keeps the survey session active.
+  - Resume continues from where it left off, maintaining accurate duration and distance calculations.
+  - Real-time sensor readings continue to update on the HUD even while paused (visual only).
+
+#### Technical Improvements
+- **State Management**: Updated `SurveyManager` to handle `isPaused` state and track `totalPausedTime`.
+- **Data Integrity**: Ensure statistics (IRI, distance, average speed) correctly exclude paused duration.
+
+#### Files Modified
+- `SurveyManager.java` - Added pause/resume logic and state tracking.
+- `ActiveSurveyFragment.java` - Added pause button logic and UI updates.
+- `fragment_active_survey.xml` - Added Pause button to layout.
+- `res/drawable/ic_pause.xml` - Added pause icon vector asset.
+
 ### 2025-12-28 14:00 (v1.2.1) - Survey Image Sync to Supabase
 
 #### New Features

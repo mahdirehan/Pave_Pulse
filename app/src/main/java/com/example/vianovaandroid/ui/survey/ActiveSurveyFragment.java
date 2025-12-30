@@ -83,6 +83,7 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     private View recordingDot;
     private LinearLayout iriValueBox;
     private MaterialButton buttonStop;
+    private MaterialButton buttonPause;
 
     // State
     private String surveyName;
@@ -180,10 +181,44 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         recordingDot = view.findViewById(R.id.recordingDot);
         iriValueBox = view.findViewById(R.id.iriValueBox);
         buttonStop = view.findViewById(R.id.buttonStop);
+        buttonPause = view.findViewById(R.id.buttonPause);
     }
 
     private void setupClickListeners() {
         buttonStop.setOnClickListener(v -> stopSurvey());
+        buttonPause.setOnClickListener(v -> togglePause());
+    }
+
+    private void togglePause() {
+        if (surveyManager.isPaused()) {
+            // Resume
+            surveyManager.resumeSurvey();
+            buttonPause.setText("PAUSE");
+            buttonPause.setIconResource(R.drawable.ic_pause);
+            textRecordingMode.setText("Recording " + surveyMode.toUpperCase());
+            
+            // Resume animation
+            if (pulseAnimator != null && !pulseAnimator.isRunning()) {
+                pulseAnimator.start();
+            }
+            recordingDot.setAlpha(1f);
+            
+            Toast.makeText(requireContext(), "Survey Resumed", Toast.LENGTH_SHORT).show();
+        } else {
+            // Pause
+            surveyManager.pauseSurvey();
+            buttonPause.setText("RESUME");
+            buttonPause.setIconResource(R.drawable.ic_play_arrow);
+            textRecordingMode.setText("SURVEY PAUSED");
+            
+            // Stop animation
+            if (pulseAnimator != null) {
+                pulseAnimator.cancel();
+            }
+            recordingDot.setAlpha(0.5f); // Dim the dot
+            
+            Toast.makeText(requireContext(), "Survey Paused", Toast.LENGTH_SHORT).show();
+        }
     }
 
     /**
@@ -587,8 +622,25 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     @Override
     public void onResume() {
         super.onResume();
-        surveyManager.registerSensors();
-        surveyManager.startLocationUpdates();
+        
+        // Restore UI state if coming back to screen
+        if (surveyManager.isPaused()) {
+            buttonPause.setText("RESUME");
+            buttonPause.setIconResource(R.drawable.ic_play_arrow);
+            textRecordingMode.setText("SURVEY PAUSED");
+            if (pulseAnimator != null) pulseAnimator.cancel();
+            recordingDot.setAlpha(0.5f);
+        } else {
+            // Normal resume logic
+            surveyManager.registerSensors();
+            surveyManager.startLocationUpdates();
+            
+            // Ensure animation is running
+            if (pulseAnimator != null && !pulseAnimator.isRunning()) {
+                pulseAnimator.start();
+            }
+            recordingDot.setAlpha(1f);
+        }
     }
 
     @Override
