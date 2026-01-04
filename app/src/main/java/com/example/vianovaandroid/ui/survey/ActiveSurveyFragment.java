@@ -623,6 +623,20 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     public void onResume() {
         super.onResume();
         
+        // Handle Screen Wake Lock
+        if (getActivity() != null) {
+            android.content.SharedPreferences prefs = requireContext().getSharedPreferences("survey_settings", Context.MODE_PRIVATE);
+            boolean keepScreenOn = prefs.getBoolean("keep_screen_on", true);
+            
+            if (keepScreenOn) {
+                getActivity().getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                Log.d(TAG, "Screen wake lock enabled");
+            } else {
+                getActivity().getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                Log.d(TAG, "Screen wake lock disabled by preference");
+            }
+        }
+        
         // Restore UI state if coming back to screen
         if (surveyManager.isPaused()) {
             buttonPause.setText("RESUME");
@@ -652,6 +666,11 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     @Override
     public void onDestroyView() {
         super.onDestroyView();
+        
+        // Clear Screen Wake Lock
+        if (getActivity() != null) {
+            getActivity().getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
         
         // Stop animations
         if (pulseAnimator != null) {

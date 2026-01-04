@@ -1,15 +1,24 @@
 package com.example.vianovaandroid;
 
+import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.view.MenuItem;
+import android.view.View;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
+
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.Toolbar;
-import android.content.SharedPreferences;
-import android.content.Context;
+
+import com.google.android.material.slider.RangeSlider;
 import com.google.android.material.slider.Slider;
+import com.google.android.material.materialswitch.MaterialSwitch;
+
+import java.util.List;
 import java.util.Locale;
 
 public class SettingsActivity extends AppCompatActivity {
@@ -17,12 +26,28 @@ public class SettingsActivity extends AppCompatActivity {
     private static final String KEY_CAPTURE_INTERVAL = "capture_interval_meters";
     private static final float DEFAULT_CAPTURE_INTERVAL = 5.0f;
     
+    // New Preference Keys
+    private static final String KEY_VEHICLE_TYPE = "vehicle_type";
+    private static final String KEY_SPEED_MIN = "speed_min_kmh";
+    private static final String KEY_SPEED_MAX = "speed_max_kmh";
+    private static final String KEY_IRI_ALPHA = "iri_alpha";
+    private static final String KEY_IRI_BETA = "iri_beta";
+    private static final String KEY_KEEP_SCREEN_ON = "keep_screen_on";
+
     private SharedPreferences calibrationPrefs;
     private SharedPreferences surveyPrefs;
     private Button calibrateButton;
     private Button resetCalibrationButton;
     private Slider sliderCaptureInterval;
     private TextView textIntervalValue;
+    
+    // New UI Elements
+    private MaterialSwitch switchKeepScreenOn;
+    private Spinner spinnerVehicleType;
+    private RangeSlider sliderSpeedRange;
+    private TextView textSpeedRange;
+    private Slider sliderAlpha, sliderBeta;
+    private TextView textAlphaValue, textBetaValue;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -45,13 +70,35 @@ public class SettingsActivity extends AppCompatActivity {
         resetCalibrationButton = findViewById(R.id.resetCalibrationButton);
         sliderCaptureInterval = findViewById(R.id.sliderCaptureInterval);
         textIntervalValue = findViewById(R.id.textIntervalValue);
-
+        switchKeepScreenOn = findViewById(R.id.switchKeepScreenOn);
+        
         // Set up capture interval slider
         setupCaptureIntervalSlider();
 
         // Set up click listeners
         calibrateButton.setOnClickListener(v -> calibrateSensors());
         resetCalibrationButton.setOnClickListener(v -> resetCalibration());
+        
+        // --- General Settings ---
+        setupGeneralSettings();
+
+        // --- Vehicle Type Setup ---
+        setupVehicleTypeSpinner();
+
+        // --- Speed Range Setup ---
+        setupSpeedRangeSlider();
+
+        // --- Sensitivity Setup ---
+        setupSensitivitySliders();
+    }
+    
+    private void setupGeneralSettings() {
+        boolean keepScreenOn = surveyPrefs.getBoolean(KEY_KEEP_SCREEN_ON, true);
+        switchKeepScreenOn.setChecked(keepScreenOn);
+        
+        switchKeepScreenOn.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            surveyPrefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, isChecked).apply();
+        });
     }
     
     private void setupCaptureIntervalSlider() {
@@ -88,8 +135,86 @@ public class SettingsActivity extends AppCompatActivity {
         });
     }
     
+    private void setupVehicleTypeSpinner() {
+        spinnerVehicleType = findViewById(R.id.spinnerVehicleType);
+        ArrayAdapter<CharSequence> adapter = ArrayAdapter.createFromResource(this,
+                R.array.vehicle_types, android.R.layout.simple_spinner_item);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spinnerVehicleType.setAdapter(adapter);
+        
+        // Load saved vehicle type
+        int savedVehicleIndex = surveyPrefs.getInt(KEY_VEHICLE_TYPE, 0);
+        spinnerVehicleType.setSelection(savedVehicleIndex);
+        
+        spinnerVehicleType.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                surveyPrefs.edit().putInt(KEY_VEHICLE_TYPE, position).apply();
+            }
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
+    }
+
+    private void setupSpeedRangeSlider() {
+        sliderSpeedRange = findViewById(R.id.sliderSpeedRange);
+        textSpeedRange = findViewById(R.id.textSpeedRange);
+        
+        float savedMin = surveyPrefs.getFloat(KEY_SPEED_MIN, 20f);
+        float savedMax = surveyPrefs.getFloat(KEY_SPEED_MAX, 100f);
+        
+        // Ensure values are valid for the slider
+        if (savedMin < 0) savedMin = 0;
+        if (savedMax > 120) savedMax = 120;
+        if (savedMin >= savedMax) savedMin = savedMax - 5;
+        
+        sliderSpeedRange.setValues(savedMin, savedMax);
+        updateSpeedText(savedMin, savedMax);
+
+        sliderSpeedRange.addOnChangeListener((slider, value, fromUser) -> {
+            List<Float> values = slider.getValues();
+            updateSpeedText(values.get(0), values.get(1));
+            if (fromUser) {
+                surveyPrefs.edit()
+                    .putFloat(KEY_SPEED_MIN, values.get(0))
+                    .putFloat(KEY_SPEED_MAX, values.get(1))
+                    .apply();
+            }
+        });
+    }
+
+    private void setupSensitivitySliders() {
+        sliderAlpha = findViewById(R.id.sliderAlpha);
+        sliderBeta = findViewById(R.id.sliderBeta);
+        textAlphaValue = findViewById(R.id.textAlphaValue);
+        textBetaValue = findViewById(R.id.textBetaValue);
+
+        float savedAlpha = surveyPrefs.getFloat(KEY_IRI_ALPHA, 0.8f);
+        float savedBeta = surveyPrefs.getFloat(KEY_IRI_BETA, 0.5f);
+
+        sliderAlpha.setValue(savedAlpha);
+        textAlphaValue.setText(String.format(Locale.US, "%.2f", savedAlpha));
+        
+        sliderBeta.setValue(savedBeta);
+        textBetaValue.setText(String.format(Locale.US, "%.2f", savedBeta));
+
+        sliderAlpha.addOnChangeListener((slider, value, fromUser) -> {
+            textAlphaValue.setText(String.format(Locale.US, "%.2f", value));
+            if (fromUser) surveyPrefs.edit().putFloat(KEY_IRI_ALPHA, value).apply();
+        });
+
+        sliderBeta.addOnChangeListener((slider, value, fromUser) -> {
+            textBetaValue.setText(String.format(Locale.US, "%.2f", value));
+            if (fromUser) surveyPrefs.edit().putFloat(KEY_IRI_BETA, value).apply();
+        });
+    }
+    
     private void updateIntervalText(float value) {
         textIntervalValue.setText(String.format(Locale.US, "%.0f m", value));
+    }
+    
+    private void updateSpeedText(float min, float max) {
+        textSpeedRange.setText(String.format(Locale.US, "%.0f - %.0f km/h", min, max));
     }
 
     private void calibrateSensors() {
@@ -121,4 +246,4 @@ public class SettingsActivity extends AppCompatActivity {
         }
         return super.onOptionsItemSelected(item);
     }
-} 
+}
