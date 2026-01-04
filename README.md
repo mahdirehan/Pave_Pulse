@@ -80,6 +80,30 @@ The app requires the following permissions:
 
 ## Changelog
 
+### 2025-12-30 11:45 (v1.2.4) - Screen Wake Lock
+#### New Features
+- **Keep Screen On**: Added a configurable setting to force the screen to stay on during active surveys. This prevents the OS from putting the device to sleep and interrupting sensor data collection, as recommended for reliable road surveying.
+- **General Settings**: New settings section for general app behavior configuration.
+
+#### Files Modified
+- `SettingsActivity.java` & `activity_settings.xml` - Added "Keep Screen On" toggle.
+- `ActiveSurveyFragment.java` - Implemented window flag logic to enforce wake lock based on user preference.
+
+### 2025-12-30 11:30 (v1.2.3) - Enhanced Survey Settings
+#### New Features
+- **Vehicle Configuration**: Added ability to select vehicle type (Sedan, SUV, Van, Truck, Motorcycle) which applies specific calibration multipliers to IRI calculations.
+- **Speed Limits**: Configurable minimum and maximum speed thresholds (20-100 km/h). Data recorded outside these limits is now automatically filtered to ensure validity.
+- **Advanced Sensitivity Control**: New "Advanced Sensitivity" settings allow fine-tuning of the IRI calculation algorithm:
+  - Adjustable Alpha (Peak Weight)
+  - Adjustable Beta (RMS Weight)
+- **Settings UI Overhaul**: completely redesigned Settings screen with card-based layout, sliders, and intuitive controls.
+
+#### Files Modified
+- `SurveyManager.java` - Implemented dynamic vehicle multipliers and speed filtering logic.
+- `SettingsActivity.java` - Added logic for handling new vehicle and sensitivity preferences.
+- `activity_settings.xml` - Redesigned layout with new configuration cards.
+- `res/values/arrays.xml` - Added vehicle types and speed range resources.
+
 ### 2025-12-29 14:00 (v1.2.2) - Survey Pause/Resume
 #### New Features
 - **Pause/Resume Functionality**: Users can now pause an active survey and resume it later.

@@ -95,9 +95,14 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     // ==================== eIRI Windowed Calculation (matching Python iricode.py) ====================
     // Algorithm: eIRI = alpha * peak + beta * rms
     // Window: 1 second of vertical acceleration data
-    private static final float IRI_ALPHA = 0.8f;  // Peak weight
-    private static final float IRI_BETA = 0.5f;   // RMS weight
+    private float iriAlpha = 0.8f;  // Peak weight
+    private float iriBeta = 0.5f;   // RMS weight
     private static final int IRI_WINDOW_SIZE_MS = 1000; // 1 second window
+    
+    // Advanced settings
+    private float minSpeedKmh = 20f;
+    private float maxSpeedKmh = 100f;
+    private float vehicleMultiplier = 1.0f;
     
     // Buffer for vertical acceleration readings within the current window
     private final List<Float> verticalAccelBuffer = new ArrayList<>();
@@ -396,6 +401,26 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         // Load capture interval from settings
         SharedPreferences surveyPrefs = context.getSharedPreferences(PREFS_SURVEY_SETTINGS, Context.MODE_PRIVATE);
         this.captureIntervalMeters = surveyPrefs.getFloat(KEY_CAPTURE_INTERVAL, DEFAULT_CAPTURE_INTERVAL);
+        
+        // Load Advanced Settings
+        this.iriAlpha = surveyPrefs.getFloat("iri_alpha", 0.8f);
+        this.iriBeta = surveyPrefs.getFloat("iri_beta", 0.5f);
+        this.minSpeedKmh = surveyPrefs.getFloat("speed_min_kmh", 20f);
+        this.maxSpeedKmh = surveyPrefs.getFloat("speed_max_kmh", 100f);
+        
+        // Determine Vehicle Multiplier
+        int vehicleType = surveyPrefs.getInt("vehicle_type", 0); 
+        switch (vehicleType) {
+            case 1: this.vehicleMultiplier = 1.2f; break; // SUV (stiffer)
+            case 2: this.vehicleMultiplier = 1.1f; break; // Van
+            case 3: this.vehicleMultiplier = 0.8f; break; // Truck
+            case 4: this.vehicleMultiplier = 1.5f; break; // Motorcycle
+            default: this.vehicleMultiplier = 1.0f;       // Sedan
+        }
+        
+        Log.d(TAG, String.format("Survey Config: Alpha=%.2f, Beta=%.2f, VehicleMult=%.2f, Speed=%.0f-%.0f", 
+              iriAlpha, iriBeta, vehicleMultiplier, minSpeedKmh, maxSpeedKmh));
+
         this.lastCaptureLocation = null;
         this.imagesCaptured = 0;
         
@@ -633,8 +658,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         // Calculate RMS (Root Mean Square)
         float rms = (float) Math.sqrt(sumSquares / accelerations.size());
         
-        // Calculate eIRI using the Python formula
-        float eIRI = IRI_ALPHA * peak + IRI_BETA * rms;
+        // Calculate eIRI using the Python formula with dynamic settings
+        float eIRI = (this.iriAlpha * peak + this.iriBeta * rms) * this.vehicleMultiplier;
         
         Log.d(TAG, String.format("Window IRI: peak=%.3f, rms=%.3f, eIRI=%.3f (samples=%d)", 
             peak, rms, eIRI, accelerations.size()));
@@ -648,6 +673,27 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     private void processIRIWindow() {
         if (verticalAccelBuffer.isEmpty()) {
             return;
+        }
+        
+        // CHECK SPEED LIMITS
+        // Only enforce min speed check if we are actually moving significantly to avoid noise when stopped
+        // But the requirement says "Data valid only between 20-100".
+        // However, user might be stopped at a light. We should probably just skip processing IRI 
+        // for that window if speed is out of range, but keep recording GPS path?
+        // The prompt said: "flag or discard segments recorded under or over"
+        // Here we will discard the IRI calculation for this window but keep the window time moving.
+        
+        boolean isSpeedValid = currentSpeed >= minSpeedKmh && currentSpeed <= maxSpeedKmh;
+        
+        // Exception: Always allow calculation if speed is 0 (stopped) so we don't record huge bumps when handling the phone? 
+        // Actually, Roadroid says "IRI values are not recorded if driving under 20km/h".
+        // So we strictly enforce the range.
+        
+        if (!isSpeedValid) {
+             Log.d(TAG, "Skipping IRI Window: Speed " + currentSpeed + " outside range (" + minSpeedKmh + "-" + maxSpeedKmh + ")");
+             verticalAccelBuffer.clear();
+             windowStartTime = System.currentTimeMillis();
+             return;
         }
         
         // Calculate eIRI for this window
