@@ -17,6 +17,7 @@ import android.os.Looper;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.core.app.ActivityCompat;
 
 import com.google.android.gms.location.FusedLocationProviderClient;
@@ -85,6 +86,13 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     private float captureIntervalMeters = DEFAULT_CAPTURE_INTERVAL;
     private Location lastCaptureLocation = null;
     private int imagesCaptured = 0;
+
+    // ==================== Video Capture Result ====================
+    // Populated by SurveyForegroundService on VideoRecordEvent.Finalize. Read at stopSurvey()
+    // time to embed in SurveyResult. Null when video was disabled or hardware unsupported.
+    @Nullable private String videoFilePath = null;
+    private long videoDurationMs = 0L;
+    private long videoSizeBytes  = 0L;
     
     // IRI calculation
     private float currentIRI = 0f;
@@ -241,11 +249,18 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         public final int dataPoints;
         public final List<Location> locationPoints;
         public final List<IntervalSegment> intervalSegments;
-        
-        public SurveyResult(String surveyId, String surveyName, long duration, double distance, 
-                          float avgSpeed, float avgIRI, float maxIRI, 
+
+        // Video capture result - all null/0 when video was disabled, hardware
+        // unsupported, storage-aborted, or the user opted out at pre-flight.
+        @Nullable public final String videoFilePath;
+        public final long videoDurationMs;
+        public final long videoSizeBytes;
+
+        public SurveyResult(String surveyId, String surveyName, long duration, double distance,
+                          float avgSpeed, float avgIRI, float maxIRI,
                           int dataPoints, List<Location> locationPoints,
-                          List<IntervalSegment> intervalSegments) {
+                          List<IntervalSegment> intervalSegments,
+                          @Nullable String videoFilePath, long videoDurationMs, long videoSizeBytes) {
             this.surveyId = surveyId;
             this.surveyName = surveyName;
             this.duration = duration;
@@ -256,6 +271,14 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             this.dataPoints = dataPoints;
             this.locationPoints = locationPoints;
             this.intervalSegments = intervalSegments;
+            this.videoFilePath = videoFilePath;
+            this.videoDurationMs = videoDurationMs;
+            this.videoSizeBytes = videoSizeBytes;
+        }
+
+        /** Convenience: true when a video file was successfully recorded for this survey. */
+        public boolean hasVideo() {
+            return videoFilePath != null;
         }
     }
     
@@ -423,7 +446,12 @@ public class SurveyManager implements SensorEventListener, LocationListener {
 
         this.lastCaptureLocation = null;
         this.imagesCaptured = 0;
-        
+
+        // Reset video result for new survey
+        this.videoFilePath = null;
+        this.videoDurationMs = 0L;
+        this.videoSizeBytes  = 0L;
+
         Log.d(TAG, "Image capture interval set to: " + captureIntervalMeters + " meters");
         
         // Start collecting data
@@ -459,13 +487,48 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     public void incrementImagesCaptured() {
         imagesCaptured++;
     }
+
+    /**
+     * Called by {@link SurveyForegroundService} after {@code VideoRecordEvent.Finalize}
+     * so the next {@link #stopSurvey()} can embed the video info in {@link SurveyResult}.
+     *
+     * @param filePath  absolute path of the saved mp4, or null if no video was produced
+     * @param durationMs actual recorded duration (excluding paused intervals)
+     * @param sizeBytes  on-disk size of the mp4
+     */
+    public void setVideoResult(@Nullable String filePath, long durationMs, long sizeBytes) {
+        this.videoFilePath   = filePath;
+        this.videoDurationMs = durationMs;
+        this.videoSizeBytes  = sizeBytes;
+        Log.d(TAG, "Video result set: path=" + filePath + " dur=" + durationMs + "ms size=" + sizeBytes);
+    }
+
+    /** Returns the recorded video path for the current/last survey, or null if none. */
+    @Nullable
+    public String getVideoFilePath() {
+        return videoFilePath;
+    }
     
     /**
-     * Stop current survey and return results
+     * Stop current survey and return results.
+     *
+     * <p>Also tears down the foreground service (if running) so any active video
+     * Recording is finalized. Note: when this is called from a path that bypasses
+     * the fragment's stop coordination (e.g. MainActivity back-press), the video
+     * Finalize is asynchronous - the returned {@link SurveyResult} may not yet
+     * have {@code videoFilePath} populated, but the mp4 file itself is still
+     * flushed to disk by the service's {@code onDestroy} -> {@code stopRecording}.
      */
     public synchronized SurveyResult stopSurvey() {
         if (!isRecording) {
             return null;
+        }
+
+        // Stop the foreground service first so any active Recording flushes its mp4 header.
+        try {
+            context.stopService(new android.content.Intent(context, SurveyForegroundService.class));
+        } catch (Exception e) {
+            Log.w(TAG, "stopService failed", e);
         }
         
         // Process any remaining data in the buffer before stopping
@@ -499,7 +562,10 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             maxIRI,
             dataPoints,
             new ArrayList<>(locationPoints),
-            new ArrayList<>(intervalSegments)
+            new ArrayList<>(intervalSegments),
+            videoFilePath,
+            videoDurationMs,
+            videoSizeBytes
         );
         
         // Safe listener capture

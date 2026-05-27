@@ -2,14 +2,17 @@ package com.example.vianovaandroid;
 
 import android.Manifest;
 import android.app.ProgressDialog;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.MediaStore;
 import android.util.Base64;
 import android.util.Log;
 import android.view.LayoutInflater;
@@ -40,6 +43,7 @@ import com.example.vianovaandroid.data.GpsPoint;
 import com.example.vianovaandroid.data.SupabaseClient;
 import com.example.vianovaandroid.data.SurveyData;
 import com.example.vianovaandroid.worker.ImageZipWorker;
+import com.example.vianovaandroid.worker.VideoZipWorker;
 import com.google.android.gms.maps.model.LatLng;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -55,8 +59,11 @@ import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -559,6 +566,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             private final Button downloadMetadataButton;
             private final Button uploadToCloudButton;
             private final Button exportImagesButton;
+            private final Button exportVideoButton;
 
             ViewHolder(View view) {
                 super(view);
@@ -571,6 +579,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 downloadMetadataButton = view.findViewById(R.id.downloadMetadataButton);
                 uploadToCloudButton = view.findViewById(R.id.uploadToCloudButton);
                 exportImagesButton = view.findViewById(R.id.exportImagesButton);
+                exportVideoButton = view.findViewById(R.id.exportVideoButton);
             }
 
             void bind(SurveyData survey) {
@@ -588,6 +597,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 downloadMetadataButton.setOnClickListener(v -> SurveyHistoryActivity.this.downloadMetadata(survey));
                 uploadToCloudButton.setOnClickListener(v -> SurveyHistoryActivity.this.uploadToCloud(survey));
                 exportImagesButton.setOnClickListener(v -> SurveyHistoryActivity.this.exportSurveyImages(survey));
+                exportVideoButton.setOnClickListener(v -> SurveyHistoryActivity.this.exportSurveyVideo(survey));
             }
         }
     }
@@ -688,23 +698,219 @@ public class SurveyHistoryActivity extends AppCompatActivity {
     }
     
     private void shareZipFile(String zipPath) {
-        try {
-            File zipFile = new File(zipPath);
-            Uri zipUri = FileProvider.getUriForFile(this,
-                getApplicationContext().getPackageName() + ".provider", zipFile);
-            
-            Intent shareIntent = new Intent(Intent.ACTION_SEND);
-            shareIntent.setType("application/zip");
-            shareIntent.putExtra(Intent.EXTRA_STREAM, zipUri);
-            shareIntent.setClipData(android.content.ClipData.newRawUri(null, zipUri));
-            shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            
-            startActivity(Intent.createChooser(shareIntent, "Share Images ZIP"));
-        } catch (Exception e) {
-            Log.e(TAG, "Error sharing ZIP file", e);
-            Toast.makeText(this, "Error sharing file: " + e.getMessage(), 
-                Toast.LENGTH_SHORT).show();
+        shareFile(new File(zipPath), "application/zip", "Share Images ZIP");
+    }
+
+    // ==================== Video Export (smart: raw mp4 for single file, zip for multi) ====================
+
+    private final ExecutorService videoExportExecutor = Executors.newSingleThreadExecutor();
+
+    /**
+     * Entry point for the EXPORT VIDEO button. Examines the survey's videos folder and:
+     * <ul>
+     *   <li>If exactly one mp4 -> share/save the raw file with the correct MIME type
+     *       (skipping a useless ZIP step since H.264 is already maximally compressed).
+     *   <li>If multiple mp4s (rare watchdog-stop + restart case) -> enqueue
+     *       {@link VideoZipWorker} and share/save the resulting zip.
+     * </ul>
+     */
+    private void exportSurveyVideo(SurveyData survey) {
+        File videosDir = new File(getExternalFilesDir(null),
+                "surveys/" + survey.getSurveyId() + "/videos");
+        File[] videos = videosDir.exists()
+                ? videosDir.listFiles((d, n) -> n.toLowerCase().endsWith(".mp4"))
+                : null;
+        if (videos == null || videos.length == 0) {
+            Toast.makeText(this, "No video found for this survey", Toast.LENGTH_SHORT).show();
+            return;
         }
+        long totalBytes = 0;
+        for (File f : videos) totalBytes += f.length();
+        final boolean singleFile = videos.length == 1;
+        final File singleVideo = singleFile ? videos[0] : null;
+        String sizeStr = String.format(Locale.US, "%.1f MB", totalBytes / 1024.0 / 1024.0);
+
+        new AlertDialog.Builder(this)
+            .setTitle("Export Video")
+            .setMessage(singleFile
+                    ? "Export 1 video file (" + sizeStr + ") as MP4?"
+                    : "Export " + videos.length + " video files (" + sizeStr + ") as a ZIP?")
+            .setPositiveButton("Save to Downloads", (d, w) -> {
+                if (singleFile) {
+                    saveFileToDownloads(singleVideo, "video/mp4");
+                } else {
+                    startVideoZipCreation(survey, /*share=*/ false);
+                }
+            })
+            .setNeutralButton("Share", (d, w) -> {
+                if (singleFile) {
+                    shareFile(singleVideo, "video/mp4", "Share Video");
+                } else {
+                    startVideoZipCreation(survey, /*share=*/ true);
+                }
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    /**
+     * Multi-file branch - enqueue {@link VideoZipWorker} and route to share/save on success.
+     */
+    private void startVideoZipCreation(SurveyData survey, boolean share) {
+        ProgressDialog progressDialog = new ProgressDialog(this);
+        progressDialog.setTitle("Creating Video ZIP");
+        progressDialog.setMessage("Processing videos...");
+        progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        progressDialog.setMax(100);
+        progressDialog.setCancelable(false);
+        progressDialog.show();
+
+        Data inputData = new Data.Builder()
+                .putString(VideoZipWorker.KEY_SURVEY_ID, survey.getSurveyId())
+                .putString(VideoZipWorker.KEY_SURVEY_NAME, survey.getSurveyName())
+                .build();
+
+        OneTimeWorkRequest zipRequest = new OneTimeWorkRequest.Builder(VideoZipWorker.class)
+                .setInputData(inputData)
+                .build();
+
+        WorkManager workManager = WorkManager.getInstance(this);
+        workManager.enqueue(zipRequest);
+
+        workManager.getWorkInfoByIdLiveData(zipRequest.getId())
+                .observe(this, workInfo -> {
+                    if (workInfo == null) return;
+                    if (workInfo.getState() == WorkInfo.State.RUNNING) {
+                        Data progress = workInfo.getProgress();
+                        int progressValue = progress.getInt(VideoZipWorker.KEY_PROGRESS, 0);
+                        String currentFile = progress.getString(VideoZipWorker.KEY_CURRENT_FILE);
+                        progressDialog.setProgress(progressValue);
+                        if (currentFile != null) {
+                            progressDialog.setMessage("Processing: " + currentFile);
+                        }
+                    } else if (workInfo.getState() == WorkInfo.State.SUCCEEDED) {
+                        progressDialog.dismiss();
+                        String zipPath = workInfo.getOutputData().getString(VideoZipWorker.KEY_ZIP_PATH);
+                        int videoCount = workInfo.getOutputData().getInt(VideoZipWorker.KEY_VIDEO_COUNT, 0);
+                        if (zipPath != null) {
+                            Toast.makeText(this,
+                                    String.format(Locale.US, "ZIP created with %d videos", videoCount),
+                                    Toast.LENGTH_SHORT).show();
+                            File zipFile = new File(zipPath);
+                            if (share) {
+                                shareFile(zipFile, "application/zip", "Share Video ZIP");
+                            } else {
+                                saveFileToDownloads(zipFile, "application/zip");
+                            }
+                        }
+                    } else if (workInfo.getState() == WorkInfo.State.FAILED) {
+                        progressDialog.dismiss();
+                        String error = workInfo.getOutputData().getString("error");
+                        Toast.makeText(this,
+                                "Failed to create video ZIP: " + (error != null ? error : "Unknown error"),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+    }
+
+    /**
+     * Share a file via the system chooser using FileProvider + ACTION_SEND.
+     * Works for both .mp4 (video/mp4) and .zip (application/zip) etc.
+     */
+    private void shareFile(File file, String mime, String chooserTitle) {
+        try {
+            Uri uri = FileProvider.getUriForFile(this,
+                    getApplicationContext().getPackageName() + ".provider", file);
+            Intent shareIntent = new Intent(Intent.ACTION_SEND);
+            shareIntent.setType(mime);
+            shareIntent.putExtra(Intent.EXTRA_STREAM, uri);
+            shareIntent.setClipData(android.content.ClipData.newRawUri(null, uri));
+            shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(shareIntent, chooserTitle));
+        } catch (Exception e) {
+            Log.e(TAG, "Error sharing file", e);
+            Toast.makeText(this, "Error sharing file: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /**
+     * Copy a file into the device's public Downloads folder, using {@link MediaStore.Downloads}
+     * on Android Q+ or {@link Environment#DIRECTORY_DOWNLOADS} + {@link MediaScannerConnection}
+     * on older versions. The operation runs on a background executor with a ProgressDialog
+     * since large videos can take several seconds.
+     */
+    private void saveFileToDownloads(File src, String mime) {
+        ProgressDialog dlg = new ProgressDialog(this);
+        dlg.setTitle("Saving to Downloads");
+        dlg.setMessage("Copying " + src.getName() + "...");
+        dlg.setCancelable(false);
+        dlg.show();
+
+        videoExportExecutor.execute(() -> {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    saveViaMediaStore(src, mime);
+                } else {
+                    saveViaLegacyDownloads(src, mime);
+                }
+                runOnUiThread(() -> {
+                    dlg.dismiss();
+                    Toast.makeText(this, "Saved to Downloads: " + src.getName(),
+                            Toast.LENGTH_LONG).show();
+                });
+            } catch (Exception e) {
+                Log.e(TAG, "Save to Downloads failed", e);
+                runOnUiThread(() -> {
+                    dlg.dismiss();
+                    Toast.makeText(this, "Save failed: " + e.getMessage(),
+                            Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    @androidx.annotation.RequiresApi(api = Build.VERSION_CODES.Q)
+    private void saveViaMediaStore(File src, String mime) throws IOException {
+        ContentValues cv = new ContentValues();
+        cv.put(MediaStore.Downloads.DISPLAY_NAME, src.getName());
+        cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+        cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+        cv.put(MediaStore.Downloads.IS_PENDING, 1);
+        Uri dst = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+        if (dst == null) throw new IOException("MediaStore.insert returned null");
+        try (FileInputStream in = new FileInputStream(src);
+             OutputStream out = getContentResolver().openOutputStream(dst)) {
+            if (out == null) throw new IOException("openOutputStream returned null");
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+        }
+        ContentValues done = new ContentValues();
+        done.put(MediaStore.Downloads.IS_PENDING, 0);
+        getContentResolver().update(dst, done, null, null);
+    }
+
+    private void saveViaLegacyDownloads(File src, String mime) throws IOException {
+        File downloadsDir = Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS);
+        if (!downloadsDir.exists() && !downloadsDir.mkdirs()) {
+            throw new IOException("Could not create Downloads directory");
+        }
+        File dst = new File(downloadsDir, src.getName());
+        try (FileInputStream in = new FileInputStream(src);
+             FileOutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+        }
+        MediaScannerConnection.scanFile(this,
+                new String[]{dst.getAbsolutePath()},
+                new String[]{mime},
+                null);
     }
 
     @Override

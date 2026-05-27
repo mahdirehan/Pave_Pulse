@@ -46,14 +46,13 @@
                     android:orientation="vertical"
                     android:padding="16dp">
 
-                    <com.google.android.material.materialswitch.MaterialSwitch
+                    <com.google.android.material.switchmaterial.SwitchMaterial
                         android:id="@+id/switchKeepScreenOn"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="Keep Screen On"
                         android:textSize="16sp"
-                        android:checked="true"
-                        app:showText="false" />
+                        android:checked="true" />
 
                     <TextView
                         android:layout_width="wrap_content"
@@ -89,7 +88,31 @@
                     android:orientation="vertical"
                     android:padding="16dp">
 
+                    <com.google.android.material.switchmaterial.SwitchMaterial
+                        android:id="@+id/switchEnableImageCapture"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Capture Images During Survey"
+                        android:textSize="16sp"
+                        android:checked="true" />
+
                     <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Saves a photo every N meters during the survey. Turn off to skip image capture entirely."
+                        android:textSize="12sp"
+                        android:textColor="@android:color/darker_gray"
+                        android:layout_marginTop="4dp" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:background="@color/divider"
+                        android:layout_marginTop="16dp"
+                        android:layout_marginBottom="16dp" />
+
+                    <TextView
+                        android:id="@+id/labelCaptureInterval"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="Capture Interval (meters)"
@@ -119,9 +142,129 @@
                         android:layout_marginTop="8dp" />
 
                     <TextView
+                        android:id="@+id/captureIntervalHelp"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="Images will be captured automatically at this distance interval during surveys."
+                        android:textSize="12sp"
+                        android:textColor="@android:color/darker_gray"
+                        android:layout_marginTop="8dp" />
+
+                </LinearLayout>
+
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Video Recording Settings Section -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Video Recording"
+                android:textSize="18sp"
+                android:textStyle="bold"
+                android:textColor="@color/purple_500"
+                android:layout_marginBottom="16dp" />
+
+            <com.google.android.material.card.MaterialCardView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                app:cardCornerRadius="12dp"
+                app:cardElevation="2dp"
+                android:layout_marginBottom="24dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="16dp">
+
+                    <com.google.android.material.switchmaterial.SwitchMaterial
+                        android:id="@+id/switchEnableVideo"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Record Video During Survey"
+                        android:textSize="16sp"
+                        android:checked="true" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Captures a continuous video alongside interval images. Requires sufficient device storage."
+                        android:textSize="12sp"
+                        android:textColor="@android:color/darker_gray"
+                        android:layout_marginTop="4dp" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:background="@color/divider"
+                        android:layout_marginTop="16dp"
+                        android:layout_marginBottom="16dp" />
+
+                    <com.google.android.material.switchmaterial.SwitchMaterial
+                        android:id="@+id/switchEnableVideoAudio"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Record Audio with Video"
+                        android:textSize="16sp"
+                        android:checked="true" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Includes microphone audio in the recorded video. Turn off for video-only."
+                        android:textSize="12sp"
+                        android:textColor="@android:color/darker_gray"
+                        android:layout_marginTop="4dp" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:background="@color/divider"
+                        android:layout_marginTop="16dp"
+                        android:layout_marginBottom="16dp" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Video Quality"
+                        android:textSize="14sp"
+                        android:textColor="@android:color/darker_gray" />
+
+                    <RadioGroup
+                        android:id="@+id/radioVideoQuality"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:layout_marginTop="8dp">
+
+                        <com.google.android.material.radiobutton.MaterialRadioButton
+                            android:id="@+id/radioVideoFhd"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Full HD (1080p, ~18 MB/min)"
+                            android:textSize="14sp"
+                            android:checked="true" />
+
+                        <com.google.android.material.radiobutton.MaterialRadioButton
+                            android:id="@+id/radioVideoHd"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="HD (720p, ~8 MB/min)"
+                            android:textSize="14sp" />
+
+                        <com.google.android.material.radiobutton.MaterialRadioButton
+                            android:id="@+id/radioVideoSd"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="SD (480p, ~3 MB/min)"
+                            android:textSize="14sp" />
+
+                    </RadioGroup>
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Higher quality uses more storage. A 30-minute survey at Full HD is roughly 500 MB."
                         android:textSize="12sp"
                         android:textColor="@android:color/darker_gray"
                         android:layout_marginTop="8dp" />

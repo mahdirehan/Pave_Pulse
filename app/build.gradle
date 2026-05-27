@@ -61,6 +61,7 @@ dependencies {
     // Add lifecycle dependencies
     implementation "androidx.lifecycle:lifecycle-runtime:2.6.2"
     implementation "androidx.lifecycle:lifecycle-common-java8:2.6.2"
+    implementation "androidx.lifecycle:lifecycle-service:2.6.2"
     
     // Data Binding
     implementation 'androidx.databinding:databinding-runtime:8.1.2'

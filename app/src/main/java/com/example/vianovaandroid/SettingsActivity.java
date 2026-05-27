@@ -7,6 +7,7 @@ import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.RadioGroup;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -16,7 +17,8 @@ import androidx.appcompat.widget.Toolbar;
 
 import com.google.android.material.slider.RangeSlider;
 import com.google.android.material.slider.Slider;
-import com.google.android.material.materialswitch.MaterialSwitch;
+import com.google.android.material.switchmaterial.SwitchMaterial;
+import com.google.android.material.radiobutton.MaterialRadioButton;
 
 import java.util.List;
 import java.util.Locale;
@@ -34,20 +36,38 @@ public class SettingsActivity extends AppCompatActivity {
     private static final String KEY_IRI_BETA = "iri_beta";
     private static final String KEY_KEEP_SCREEN_ON = "keep_screen_on";
 
+    // Image Capture Preference Keys
+    public static final String KEY_ENABLE_IMAGE_CAPTURE = "enable_image_capture";
+
+    // Video Recording Preference Keys
+    public static final String KEY_ENABLE_VIDEO        = "enable_video_recording";
+    public static final String KEY_ENABLE_VIDEO_AUDIO  = "enable_video_audio";
+    public static final String KEY_VIDEO_QUALITY       = "video_quality"; // "FHD"|"HD"|"SD"
+    public static final String DEFAULT_VIDEO_QUALITY   = "FHD";
+
     private SharedPreferences calibrationPrefs;
     private SharedPreferences surveyPrefs;
     private Button calibrateButton;
     private Button resetCalibrationButton;
     private Slider sliderCaptureInterval;
     private TextView textIntervalValue;
-    
+    private TextView labelCaptureInterval;
+    private TextView captureIntervalHelp;
+    private SwitchMaterial switchEnableImageCapture;
+
     // New UI Elements
-    private MaterialSwitch switchKeepScreenOn;
+    private SwitchMaterial switchKeepScreenOn;
     private Spinner spinnerVehicleType;
     private RangeSlider sliderSpeedRange;
     private TextView textSpeedRange;
     private Slider sliderAlpha, sliderBeta;
     private TextView textAlphaValue, textBetaValue;
+
+    // Video Recording UI Elements
+    private SwitchMaterial switchEnableVideo;
+    private SwitchMaterial switchEnableVideoAudio;
+    private RadioGroup    radioVideoQuality;
+    private MaterialRadioButton radioVideoFhd, radioVideoHd, radioVideoSd;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -70,10 +90,16 @@ public class SettingsActivity extends AppCompatActivity {
         resetCalibrationButton = findViewById(R.id.resetCalibrationButton);
         sliderCaptureInterval = findViewById(R.id.sliderCaptureInterval);
         textIntervalValue = findViewById(R.id.textIntervalValue);
+        labelCaptureInterval = findViewById(R.id.labelCaptureInterval);
+        captureIntervalHelp = findViewById(R.id.captureIntervalHelp);
+        switchEnableImageCapture = findViewById(R.id.switchEnableImageCapture);
         switchKeepScreenOn = findViewById(R.id.switchKeepScreenOn);
-        
+
         // Set up capture interval slider
         setupCaptureIntervalSlider();
+
+        // Set up image-capture master toggle (gates the interval slider above).
+        setupImageCaptureSettings();
 
         // Set up click listeners
         calibrateButton.setOnClickListener(v -> calibrateSensors());
@@ -81,6 +107,9 @@ public class SettingsActivity extends AppCompatActivity {
         
         // --- General Settings ---
         setupGeneralSettings();
+
+        // --- Video Recording Settings ---
+        setupVideoSettings();
 
         // --- Vehicle Type Setup ---
         setupVehicleTypeSpinner();
@@ -99,6 +128,87 @@ public class SettingsActivity extends AppCompatActivity {
         switchKeepScreenOn.setOnCheckedChangeListener((buttonView, isChecked) -> {
             surveyPrefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, isChecked).apply();
         });
+    }
+
+    /**
+     * Wire the image-capture master toggle. When it is off, no photos are taken during a
+     * survey - the interval slider is greyed out to reflect that it has no effect.
+     * GPS / sensor / IRI recording is unaffected.
+     */
+    private void setupImageCaptureSettings() {
+        boolean imageCaptureEnabled = surveyPrefs.getBoolean(KEY_ENABLE_IMAGE_CAPTURE, true);
+        switchEnableImageCapture.setChecked(imageCaptureEnabled);
+        applyImageCaptureSubControlsEnabled(imageCaptureEnabled);
+
+        switchEnableImageCapture.setOnCheckedChangeListener((b, isChecked) -> {
+            surveyPrefs.edit().putBoolean(KEY_ENABLE_IMAGE_CAPTURE, isChecked).apply();
+            applyImageCaptureSubControlsEnabled(isChecked);
+        });
+    }
+
+    /** Grey out the capture-interval slider + labels when image capture is turned off. */
+    private void applyImageCaptureSubControlsEnabled(boolean enabled) {
+        float alpha = enabled ? 1.0f : 0.4f;
+        sliderCaptureInterval.setEnabled(enabled);
+        sliderCaptureInterval.setAlpha(alpha);
+        textIntervalValue.setAlpha(alpha);
+        if (labelCaptureInterval != null) labelCaptureInterval.setAlpha(alpha);
+        if (captureIntervalHelp != null) captureIntervalHelp.setAlpha(alpha);
+    }
+
+    /**
+     * Wire the three video-recording controls (master enable, audio toggle, quality radio)
+     * to the survey_settings SharedPreferences. When the master toggle is off, the audio
+     * + quality controls are greyed out and become non-interactive.
+     */
+    private void setupVideoSettings() {
+        switchEnableVideo      = findViewById(R.id.switchEnableVideo);
+        switchEnableVideoAudio = findViewById(R.id.switchEnableVideoAudio);
+        radioVideoQuality      = findViewById(R.id.radioVideoQuality);
+        radioVideoFhd          = findViewById(R.id.radioVideoFhd);
+        radioVideoHd           = findViewById(R.id.radioVideoHd);
+        radioVideoSd           = findViewById(R.id.radioVideoSd);
+
+        boolean videoEnabled = surveyPrefs.getBoolean(KEY_ENABLE_VIDEO, true);
+        boolean audioEnabled = surveyPrefs.getBoolean(KEY_ENABLE_VIDEO_AUDIO, true);
+        String  quality      = surveyPrefs.getString(KEY_VIDEO_QUALITY, DEFAULT_VIDEO_QUALITY);
+
+        switchEnableVideo.setChecked(videoEnabled);
+        switchEnableVideoAudio.setChecked(audioEnabled);
+        switch (quality) {
+            case "SD":  radioVideoSd.setChecked(true);  break;
+            case "HD":  radioVideoHd.setChecked(true);  break;
+            case "FHD": default: radioVideoFhd.setChecked(true); break;
+        }
+        applyVideoSubControlsEnabled(videoEnabled);
+
+        switchEnableVideo.setOnCheckedChangeListener((b, isChecked) -> {
+            surveyPrefs.edit().putBoolean(KEY_ENABLE_VIDEO, isChecked).apply();
+            applyVideoSubControlsEnabled(isChecked);
+        });
+
+        switchEnableVideoAudio.setOnCheckedChangeListener((b, isChecked) -> {
+            surveyPrefs.edit().putBoolean(KEY_ENABLE_VIDEO_AUDIO, isChecked).apply();
+        });
+
+        radioVideoQuality.setOnCheckedChangeListener((group, checkedId) -> {
+            String q;
+            if (checkedId == R.id.radioVideoSd) q = "SD";
+            else if (checkedId == R.id.radioVideoHd) q = "HD";
+            else q = "FHD";
+            surveyPrefs.edit().putString(KEY_VIDEO_QUALITY, q).apply();
+        });
+    }
+
+    /** Grey out the audio + quality controls when the master switch is off. */
+    private void applyVideoSubControlsEnabled(boolean enabled) {
+        switchEnableVideoAudio.setEnabled(enabled);
+        radioVideoFhd.setEnabled(enabled);
+        radioVideoHd.setEnabled(enabled);
+        radioVideoSd.setEnabled(enabled);
+        float alpha = enabled ? 1.0f : 0.4f;
+        switchEnableVideoAudio.setAlpha(alpha);
+        radioVideoQuality.setAlpha(alpha);
     }
     
     private void setupCaptureIntervalSlider() {
