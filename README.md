@@ -2,18 +2,22 @@
 
 Paveagent is a native Android application designed for road condition surveying. It leverages the device's GPS, accelerometer, and camera to collect data on International Roughness Index (IRI), speed, and location.
 
-**Version:** 1.2.0
+**Version:** 1.3.0
 **Architecture:** Java + XML (Fragment-based)
 
 ## Features
 
 - **Real-time eIRI Calculation**: Uses the official algorithm (`eIRI = 0.8 * peak + 0.5 * rms`) with 1-second windowing to estimate road roughness.
 - **GPS Tracking**: Records high-accuracy GPS tracks during surveys.
-- **Video Recording**: Option to record video simultaneously with sensor data.
+- **Video Recording**: Continuous video recording via foreground service architecture:
+  - Survives app backgrounding and screen-off
+  - Configurable quality (FHD/HD/SD) and audio toggle
+  - Syncs with survey pause/resume
+  - Smart export (direct MP4 or ZIP for multiple segments)
 - **Interval-Based Image Capture**: Automatically captures images at configurable distance intervals (5-100m) with GPS metadata in filenames.
 - **Survey Management**: View, retry upload, and delete survey records.
-- **Image Export**: Export survey images as ZIP files for sharing or download.
-- **Storage Management**: Smart storage checks prevent data loss on low-storage devices.
+- **Media Export**: Export survey images and videos as ZIP files for sharing or download.
+- **Storage Management**: Smart pre-flight and ongoing storage checks with low-storage alerts prevent data loss.
 - **Modern UI**: Material Design 3 interface with Mint/Linen theme.
 
 ## IRI Calculation Algorithm
@@ -71,14 +75,90 @@ The app uses a custom Material theme defined in `res/values/themes.xml` and `res
 ## Permissions
 
 The app requires the following permissions:
-- `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION`: For GPS tracking.
-- `CAMERA`: For video recording and HUD background.
-- `RECORD_AUDIO`: For video audio.
-- `WRITE_EXTERNAL_STORAGE`: For saving survey data (on older Android versions).
+
+**Required (app blocks if denied):**
+- `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION`: For GPS tracking
+- `CAMERA`: For video recording and image capture
+
+**Optional (graceful degradation if denied):**
+- `RECORD_AUDIO`: For video audio (video records without audio if denied)
+- `POST_NOTIFICATIONS` (Android 13+): For low-storage alerts (falls back to Toast if denied)
+- `WRITE_EXTERNAL_STORAGE`: For saving survey data (on older Android versions)
+
+**Foreground Service (declared in manifest):**
+- `FOREGROUND_SERVICE`: For background video recording
+- `FOREGROUND_SERVICE_CAMERA`: Camera access in foreground service
+- `FOREGROUND_SERVICE_MICROPHONE`: Audio recording in foreground service
+- `FOREGROUND_SERVICE_LOCATION`: Location tracking in foreground service
 
 ---
 
 ## Changelog
+
+### 2026-05-27 04:10 (v1.3.0) - Video Recording Feature
+
+#### New Features
+- **Continuous Video Recording**: Surveys now simultaneously record video alongside interval-based image capture.
+  - Single continuous MP4 file per survey session
+  - Survives app backgrounding, screen-off, and activity recreation via foreground service architecture
+  - Video continues recording reliably even when navigating away from the app
+
+- **Video Settings**: New configuration options in Settings screen:
+  - **Enable Video**: Master toggle to enable/disable video recording
+  - **Enable Audio**: Toggle audio recording (on by default, muted when denied `RECORD_AUDIO` permission)
+  - **Video Quality**: Selectable quality - FHD (1080p, default), HD (720p), SD (480p)
+
+- **Video Pause/Resume**: Video recording pauses and resumes in sync with survey pause/resume:
+  - Accurate tracking of actual recorded duration (excludes paused time)
+  - Visual feedback with "VIDEO REC" (red) and "VIDEO PAUSED" (orange) HUD indicators
+
+- **Storage Safety**:
+  - **Pre-flight Check**: Warns before survey start if storage is insufficient for video recording
+  - **Ongoing Watchdog**: 30-second interval storage monitoring during recording
+  - **Critical Low-Storage Alert**: Notification + auto-stop when storage drops below 300MB
+  - **Graceful Degradation**: Option to continue survey without video if storage is low
+
+- **Smart Video Export**: New "VIDEO" button in Survey History:
+  - **Single MP4**: Direct share/save without zipping (optimized for single video files)
+  - **Multiple Segments**: Automatically zips multiple video files with progress indicator
+  - **MediaStore Integration**: Videos visible in device gallery/Files app
+
+#### Technical Architecture
+- **SurveyForegroundService**: New `LifecycleService` that owns CameraX session and recording lifecycle
+  - Persistent notification during recording
+  - `PARTIAL_WAKE_LOCK` to prevent CPU sleep
+  - Background `HandlerThread` for I/O operations
+  - `LocalBinder` for fragment communication
+
+- **CameraX VideoCapture**: Configured with `QualitySelector` and fallback strategy
+  - Hardware compatibility check via `isUseCasesCombinationSupported()`
+  - Graceful fallback if Preview+ImageCapture+VideoCapture not supported
+
+- **Permissions**: New runtime permissions with graceful degradation:
+  - `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_CAMERA`, `FOREGROUND_SERVICE_MICROPHONE`, `FOREGROUND_SERVICE_LOCATION`
+  - `POST_NOTIFICATIONS` (Android 13+) - falls back to Toast if denied
+  - `RECORD_AUDIO` - records without audio if denied
+
+#### Files Added
+- `survey/SurveyForegroundService.java` - Foreground service for reliable video recording
+- `worker/VideoZipWorker.java` - Background worker for multi-file video ZIP creation
+- `res/drawable/ic_videocam.xml` - Video camera icon
+- `res/drawable/bg_video_rec_pill.xml` - Red recording indicator background
+- `res/drawable/bg_video_paused_pill.xml` - Orange paused indicator background
+
+#### Files Modified
+- `AndroidManifest.xml` - Added foreground service permissions and service declaration
+- `MainActivity.java` - Updated permission handling (required vs optional permissions)
+- `SettingsActivity.java` - Added video settings (enable, audio, quality)
+- `activity_settings.xml` - Added Video Recording settings section
+- `SurveyManager.java` - Added video result tracking (`videoFilePath`, `videoDurationMs`, `videoSizeBytes`)
+- `ActiveSurveyFragment.java` - Refactored as thin client binding to foreground service
+- `fragment_active_survey.xml` - Added VIDEO REC/PAUSED HUD badge
+- `SurveyHistoryActivity.java` - Added smart video export functionality
+- `survey_list_item.xml` - Added "VIDEO" export button
+- `app/build.gradle` - Added `lifecycle-service:2.6.2` dependency
+
+---
 
 ### 2025-12-30 11:45 (v1.2.4) - Screen Wake Lock
 #### New Features

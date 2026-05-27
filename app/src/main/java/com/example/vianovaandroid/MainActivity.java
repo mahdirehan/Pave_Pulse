@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
@@ -50,11 +51,28 @@ public class MainActivity extends AppCompatActivity
 
     private static final String TAG = "MainActivity";
     private static final int PERMISSIONS_REQUEST_CODE = 1234;
-    
+
+    /** Hard-required: app cannot function without these. */
     private static final String[] REQUIRED_PERMISSIONS = {
         Manifest.permission.ACCESS_FINE_LOCATION,
         Manifest.permission.ACCESS_COARSE_LOCATION,
-        Manifest.permission.CAMERA,
+        Manifest.permission.CAMERA
+    };
+
+    /**
+     * Soft-required: requested at the same time as hard-required perms, but the app
+     * degrades gracefully when these are denied.
+     * <ul>
+     *   <li>RECORD_AUDIO denied -> video records without audio
+     *   <li>POST_NOTIFICATIONS denied -> low-storage alerts fall back to Toast
+     * </ul>
+     */
+    private static final String[] OPTIONAL_PERMISSIONS_TIRAMISU = {
+        Manifest.permission.RECORD_AUDIO,
+        Manifest.permission.POST_NOTIFICATIONS
+    };
+
+    private static final String[] OPTIONAL_PERMISSIONS_PRE_TIRAMISU = {
         Manifest.permission.RECORD_AUDIO
     };
 
@@ -91,50 +109,78 @@ public class MainActivity extends AppCompatActivity
 
     private boolean hasPermissions() {
         for (String permission : REQUIRED_PERMISSIONS) {
-            if (ContextCompat.checkSelfPermission(this, permission) 
+            if (ContextCompat.checkSelfPermission(this, permission)
                     != PackageManager.PERMISSION_GRANTED) {
                 return false;
+            }
         }
-    }
         return true;
     }
 
     private void requestPermissions() {
-            List<String> permissionsToRequest = new ArrayList<>();
-            for (String permission : REQUIRED_PERMISSIONS) {
-            if (ContextCompat.checkSelfPermission(this, permission) 
+        List<String> permissionsToRequest = new ArrayList<>();
+        for (String permission : REQUIRED_PERMISSIONS) {
+            if (ContextCompat.checkSelfPermission(this, permission)
                     != PackageManager.PERMISSION_GRANTED) {
-                    permissionsToRequest.add(permission);
-                }
+                permissionsToRequest.add(permission);
             }
-            
-            if (!permissionsToRequest.isEmpty()) {
-                ActivityCompat.requestPermissions(this, 
-                    permissionsToRequest.toArray(new String[0]), 
-                    PERMISSIONS_REQUEST_CODE);
+        }
+
+        String[] optional = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                ? OPTIONAL_PERMISSIONS_TIRAMISU
+                : OPTIONAL_PERMISSIONS_PRE_TIRAMISU;
+        for (String permission : optional) {
+            if (ContextCompat.checkSelfPermission(this, permission)
+                    != PackageManager.PERMISSION_GRANTED) {
+                permissionsToRequest.add(permission);
             }
+        }
+
+        if (!permissionsToRequest.isEmpty()) {
+            ActivityCompat.requestPermissions(this,
+                permissionsToRequest.toArray(new String[0]),
+                PERMISSIONS_REQUEST_CODE);
+        }
     }
 
     @Override
-    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, 
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions,
                                           @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        
+
         if (requestCode == PERMISSIONS_REQUEST_CODE) {
-            boolean allGranted = true;
-            for (int result : grantResults) {
-                if (result != PackageManager.PERMISSION_GRANTED) {
-                    allGranted = false;
+            // Only hard-required permissions can block the app. Optional ones (RECORD_AUDIO,
+            // POST_NOTIFICATIONS) are best-effort - the survey simply degrades when they're denied.
+            boolean hardRequiredGranted = true;
+            for (int i = 0; i < permissions.length; i++) {
+                if (!isHardRequired(permissions[i])) continue;
+                if (grantResults[i] != PackageManager.PERMISSION_GRANTED) {
+                    hardRequiredGranted = false;
                     break;
                 }
-                    }
-            
-            if (allGranted) {
+            }
+
+            for (int i = 0; i < permissions.length; i++) {
+                if (isHardRequired(permissions[i])) continue;
+                if (grantResults[i] != PackageManager.PERMISSION_GRANTED) {
+                    Log.i(TAG, "Optional permission denied: " + permissions[i]
+                            + " (feature will degrade gracefully)");
+                }
+            }
+
+            if (hardRequiredGranted) {
                 showHomeFragment();
             } else {
                 showPermissionDeniedDialog();
             }
         }
+    }
+
+    private static boolean isHardRequired(String permission) {
+        for (String p : REQUIRED_PERMISSIONS) {
+            if (p.equals(permission)) return true;
+        }
+        return false;
     }
 
     private void showPermissionDeniedDialog() {

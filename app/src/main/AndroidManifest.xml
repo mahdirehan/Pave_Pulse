@@ -19,6 +19,15 @@
     <uses-permission android:name="android.permission.BODY_SENSORS" />
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
 
+    <!-- Foreground service (Android 14+ requires granular types) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+
+    <!-- Notification posting (Android 13+ runtime grant) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <uses-feature android:name="android.hardware.camera.any" />
     <uses-feature android:name="android.hardware.camera" android:required="true" />
     <uses-feature android:name="android.hardware.camera.autofocus" />
@@ -96,6 +105,13 @@
             android:name=".SurveyDetailActivity"
             android:label="Survey Details"
             android:parentActivityName=".SurveyHistoryActivity" />
+
+        <!-- Foreground service that owns the CameraX session and video Recording for the
+             duration of an active survey. Foreground-service type is required on Android 14+. -->
+        <service
+            android:name=".survey.SurveyForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="camera|microphone|location" />
 
     </application>
 </manifest>
