@@ -20,6 +20,8 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.app.ActivityCompat;
 
+import com.example.vianovaandroid.detection.Detection;
+import com.example.vianovaandroid.detection.DetectionMetadata;
 import com.google.android.gms.location.FusedLocationProviderClient;
 import com.google.android.gms.location.LocationCallback;
 import com.google.android.gms.location.LocationRequest;
@@ -28,6 +30,7 @@ import com.google.android.gms.location.LocationServices;
 import com.google.android.gms.location.Priority;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -119,12 +122,28 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     // Store all eIRI segments for export (matching Python output structure)
     private final List<IRISegment> iriSegments = new ArrayList<>();
 
+    // ==================== Road Sign Detection Log ====================
+    /**
+     * Capped, append-only log of road sign detections gathered by the YOLO
+     * pipeline during this survey. Persisted to {@code detections.json} when
+     * the survey is saved and exported to CSV from Survey History.
+     *
+     * <p>Cap exists so that a long survey on a busy road can't OOM the app.
+     * Once {@link #MAX_DETECTIONS} is reached, additional detections are
+     * silently dropped (a warning is logged once).
+     */
+    private final List<DetectionMetadata> detectionLog = new ArrayList<>();
+    private static final int MAX_DETECTIONS = 10_000;
+    private long detectionFrameCounter = 0L;
+    private boolean detectionLogFullWarned = false;
+
     // ==================== Interval Data Recording ====================
     private final List<IntervalSegment> intervalSegments = new ArrayList<>();
     
     // Current interval buffers
     private long intervalStartTime;
     private Location intervalStartLocation;
+    private Location lastIntervalEndLocation = null; // Tracks interval boundaries independently from image capture
     private final List<Location> intervalPath = new ArrayList<>();
     private final List<Float> intervalSpeeds = new ArrayList<>();
     private final List<Float> intervalVerticalAccels = new ArrayList<>();
@@ -198,13 +217,15 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         public final double latitude;
         public final double longitude;
         public final float eIRI;
-        
-        public IRISegment(int id, long timestamp, double latitude, double longitude, float eIRI) {
+        public final double distanceKm;
+
+        public IRISegment(int id, long timestamp, double latitude, double longitude, float eIRI, double distanceKm) {
             this.id = id;
             this.timestamp = timestamp;
             this.latitude = latitude;
             this.longitude = longitude;
             this.eIRI = eIRI;
+            this.distanceKm = distanceKm;
         }
     }
     
@@ -249,6 +270,9 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         public final int dataPoints;
         public final List<Location> locationPoints;
         public final List<IntervalSegment> intervalSegments;
+        
+        // Per-IRI readings with GPS coordinates (one entry per ~1 second window)
+        public final List<IRISegment> iriReadings;
 
         // Video capture result - all null/0 when video was disabled, hardware
         // unsupported, storage-aborted, or the user opted out at pre-flight.
@@ -260,6 +284,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
                           float avgSpeed, float avgIRI, float maxIRI,
                           int dataPoints, List<Location> locationPoints,
                           List<IntervalSegment> intervalSegments,
+                          List<IRISegment> iriReadings,
                           @Nullable String videoFilePath, long videoDurationMs, long videoSizeBytes) {
             this.surveyId = surveyId;
             this.surveyName = surveyName;
@@ -271,6 +296,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             this.dataPoints = dataPoints;
             this.locationPoints = locationPoints;
             this.intervalSegments = intervalSegments;
+            this.iriReadings = iriReadings;
             this.videoFilePath = videoFilePath;
             this.videoDurationMs = videoDurationMs;
             this.videoSizeBytes = videoSizeBytes;
@@ -420,6 +446,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         this.intervalIRIs.clear();
         this.intervalStartTime = System.currentTimeMillis();
         this.intervalStartLocation = null; // Will be set on first location update
+        this.lastIntervalEndLocation = null; // Reset interval tracking (independent of image capture)
         
         // Load capture interval from settings
         SharedPreferences surveyPrefs = context.getSharedPreferences(PREFS_SURVEY_SETTINGS, Context.MODE_PRIVATE);
@@ -446,6 +473,13 @@ public class SurveyManager implements SensorEventListener, LocationListener {
 
         this.lastCaptureLocation = null;
         this.imagesCaptured = 0;
+
+        // Reset detection log for new survey.
+        synchronized (detectionLog) {
+            detectionLog.clear();
+            detectionFrameCounter = 0L;
+            detectionLogFullWarned = false;
+        }
 
         // Reset video result for new survey
         this.videoFilePath = null;
@@ -483,9 +517,27 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     
     /**
      * Increment images captured count (called by fragment after successful capture)
+     * @deprecated Use {@link #confirmImageCaptureSuccess(Location)} instead to properly
+     * update lastCaptureLocation only after a successful capture.
      */
+    @Deprecated
     public void incrementImagesCaptured() {
         imagesCaptured++;
+    }
+    
+    /**
+     * Called by the fragment when an image capture actually succeeds.
+     * This updates lastCaptureLocation so the next capture trigger is based on
+     * the last SUCCESSFUL capture, not the last attempt.
+     * 
+     * @param capturedLocation The location where the image was successfully captured
+     */
+    public void confirmImageCaptureSuccess(Location capturedLocation) {
+        if (capturedLocation != null) {
+            lastCaptureLocation = capturedLocation;
+        }
+        imagesCaptured++;
+        Log.d(TAG, "Image capture confirmed - lastCaptureLocation updated, total: " + imagesCaptured);
     }
 
     /**
@@ -507,6 +559,72 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     @Nullable
     public String getVideoFilePath() {
         return videoFilePath;
+    }
+
+    // ==================== Detection log API ====================
+
+    /**
+     * Append a single road sign detection to the survey's detection log,
+     * timestamped with the current GPS reading and survey ID.
+     *
+     * <p>Thread-safe; called from the {@code ImageAnalysis} executor.
+     *
+     * @param detection      the detection to log (its lat/lng/timestamp are used)
+     * @param imageReference filename of the captured image this detection
+     *                        belongs to, or null if it came from the live preview
+     */
+    public void logDetection(@NonNull Detection detection, @Nullable String imageReference) {
+        if (!isRecording || isPaused) return;
+        if (currentSurveyId == null) return;
+
+        synchronized (detectionLog) {
+            if (detectionLog.size() >= MAX_DETECTIONS) {
+                if (!detectionLogFullWarned) {
+                    Log.w(TAG, "Detection log full (" + MAX_DETECTIONS + " entries) - dropping further detections");
+                    detectionLogFullWarned = true;
+                }
+                return;
+            }
+            DetectionMetadata meta = DetectionMetadata.fromDetection(
+                    detection, currentSurveyId, detectionFrameCounter++, imageReference);
+            detectionLog.add(meta);
+        }
+    }
+
+    /**
+     * Convenience: log a batch of detections from a single frame. Each gets the
+     * same image reference but its own metadata row.
+     */
+    public void logDetections(@NonNull List<Detection> detections, @Nullable String imageReference) {
+        if (detections.isEmpty()) return;
+        for (Detection d : detections) {
+            logDetection(d, imageReference);
+        }
+    }
+
+    /**
+     * @return defensive copy of all detections logged for the current survey.
+     */
+    @NonNull
+    public List<DetectionMetadata> getDetectionLog() {
+        synchronized (detectionLog) {
+            return new ArrayList<>(detectionLog);
+        }
+    }
+
+    /** Number of detections logged so far in the current survey. */
+    public int getDetectionCount() {
+        synchronized (detectionLog) {
+            return detectionLog.size();
+        }
+    }
+
+    public void clearDetectionLog() {
+        synchronized (detectionLog) {
+            detectionLog.clear();
+            detectionFrameCounter = 0L;
+            detectionLogFullWarned = false;
+        }
     }
     
     /**
@@ -536,6 +654,9 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             processIRIWindow();
         }
         
+        // Save any partial interval data that hasn't been recorded yet
+        savePartialIntervalIfNeeded();
+        
         isRecording = false;
         isPaused = false;
         
@@ -563,6 +684,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             dataPoints,
             new ArrayList<>(locationPoints),
             new ArrayList<>(intervalSegments),
+            new ArrayList<>(iriSegments),
             videoFilePath,
             videoDurationMs,
             videoSizeBytes
@@ -578,7 +700,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         Log.d(TAG, "Survey stopped: " + currentSurveyName + 
               ", Duration: " + duration + "s, Distance: " + totalDistance + "km" +
               ", Avg eIRI: " + avgIRI + ", Max eIRI: " + maxIRI + 
-              ", Segments: " + iriSegments.size());
+              ", IRI Readings: " + iriSegments.size() + ", Intervals: " + intervalSegments.size());
         
         return result;
     }
@@ -785,12 +907,13 @@ public class SurveyManager implements SensorEventListener, LocationListener {
                 System.currentTimeMillis(),
                 currentLatitude,
                 currentLongitude,
-                windowIRI
+                windowIRI,
+                totalDistance
             );
             iriSegments.add(segment);
             
-            Log.d(TAG, String.format("IRI Segment #%d: eIRI=%.2f at (%.6f, %.6f)", 
-                segment.id, segment.eIRI, segment.latitude, segment.longitude));
+            Log.d(TAG, String.format("IRI Segment #%d: eIRI=%.2f at (%.6f, %.6f), distance=%.3f km",
+                segment.id, segment.eIRI, segment.latitude, segment.longitude, segment.distanceKm));
         }
         
         // Notify listener with new IRI value
@@ -941,12 +1064,16 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         if (isRecording && !isPaused) {
             locationPoints.add(location);
             
-            // Interval tracking
+            // Interval tracking - buffer data regardless of GPS accuracy
             if (intervalStartLocation == null) {
                 intervalStartLocation = location;
             }
             intervalPath.add(location);
             intervalSpeeds.add(currentSpeed);
+            
+            // Check and record interval based on distance alone (not gated by GPS accuracy)
+            // This ensures intervals are always recorded when distance threshold is met
+            checkAndRecordInterval(location);
         }
         
         // ==================== Image Capture Logic ====================
@@ -954,6 +1081,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         // 1. Recording is active
         // 2. GPS accuracy is good (< 20m)
         // 3. Distance threshold is met
+        // Note: Interval recording is now separate from image capture
         if (isRecording && !isPaused && currentAccuracy < GPS_ACCURACY_THRESHOLD) {
             checkAndTriggerImageCapture(location);
         }
@@ -986,29 +1114,27 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     }
     
     /**
-     * Check if distance threshold is met and trigger image capture
+     * Check if distance threshold is met and trigger image capture.
+     * Note: This method ONLY handles image capture. Interval recording is now
+     * handled separately by checkAndRecordInterval() which runs regardless of GPS accuracy.
      */
     private void checkAndTriggerImageCapture(Location location) {
         if (lastCaptureLocation == null) {
-            // First location - set as capture point and trigger first capture
-            lastCaptureLocation = location;
-            intervalStartLocation = location; // Ensure start location is set
-            intervalStartTime = System.currentTimeMillis();
-            
+            // First accurate GPS fix - trigger first image capture
+            // Note: Don't update lastCaptureLocation here - wait for capture success callback
             triggerImageCapture(location);
-            Log.d(TAG, "Initial capture location set");
+            Log.d(TAG, "Initial image capture triggered (GPS accuracy good)");
             return;
         }
         
         float distanceSinceLastCapture = lastCaptureLocation.distanceTo(location);
         
         if (distanceSinceLastCapture >= captureIntervalMeters) {
-            // 1. Record the interval data BEFORE resetting for the next one
-            recordIntervalSegment(location, distanceSinceLastCapture);
-            
+            // Distance threshold met - trigger image capture
+            // Note: lastCaptureLocation will be updated via confirmImageCaptureSuccess()
+            // when the fragment confirms the image was actually saved
             triggerImageCapture(location);
-            lastCaptureLocation = location;
-            Log.d(TAG, String.format("Capture triggered at %.2fm distance (interval: %.0fm)", 
+            Log.d(TAG, String.format("Image capture triggered at %.2fm distance (interval: %.0fm)", 
                 distanceSinceLastCapture, captureIntervalMeters));
         }
     }
@@ -1084,6 +1210,9 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         );
 
         intervalSegments.add(segment);
+        
+        Log.d(TAG, String.format("Interval segment #%d recorded: %.2fm, avgIRI=%.2f, maxIRI=%.2f", 
+            intervalSegments.size(), distanceMeters, avgIRI, maxIRIVal));
 
         // Reset buffers for next interval
         intervalStartLocation = endLocation;
@@ -1094,6 +1223,55 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         intervalVerticalAccels.clear();
         intervalHorizontalAccels.clear();
         intervalIRIs.clear();
+    }
+    
+    /**
+     * Save any partial interval data when the survey stops.
+     * This ensures no buffered data is lost if the survey ends mid-interval.
+     */
+    private void savePartialIntervalIfNeeded() {
+        if (intervalStartLocation == null || lastLocation == null) {
+            Log.d(TAG, "No partial interval to save (missing start/end location)");
+            return;
+        }
+        if (intervalPath.isEmpty() && intervalIRIs.isEmpty()) {
+            Log.d(TAG, "No partial interval to save (no buffered data)");
+            return;
+        }
+        
+        float distanceMeters = intervalStartLocation.distanceTo(lastLocation);
+        
+        // Only save if we have meaningful data (at least 1 meter traveled OR have IRI data)
+        if (distanceMeters >= 1.0f || !intervalIRIs.isEmpty()) {
+            Log.d(TAG, String.format("Saving partial interval: %.2fm, %d IRI values, %d accel readings",
+                distanceMeters, intervalIRIs.size(), intervalVerticalAccels.size()));
+            recordIntervalSegment(lastLocation, distanceMeters);
+        } else {
+            Log.d(TAG, "Partial interval too small to save: " + distanceMeters + "m");
+        }
+    }
+    
+    /**
+     * Check if distance threshold is met and record an interval segment.
+     * This is independent of GPS accuracy and image capture - intervals are always
+     * recorded based on distance traveled to ensure IRI data is never lost.
+     */
+    private void checkAndRecordInterval(Location location) {
+        if (lastIntervalEndLocation == null) {
+            // First location - initialize interval tracking
+            lastIntervalEndLocation = location;
+            intervalStartLocation = location;
+            intervalStartTime = System.currentTimeMillis();
+            return;
+        }
+        
+        float distanceSinceLastInterval = lastIntervalEndLocation.distanceTo(location);
+        
+        if (distanceSinceLastInterval >= captureIntervalMeters) {
+            // Record the interval segment
+            recordIntervalSegment(location, distanceSinceLastInterval);
+            lastIntervalEndLocation = location;
+        }
     }
     
     /**

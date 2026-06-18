@@ -13,6 +13,13 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <!-- Road Sign Detection Overlay (Middle Layer - Transparent) -->
+    <com.example.vianovaandroid.detection.DetectionOverlayView
+        android:id="@+id/detectionOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@string/detection_overlay_description" />
+
     <!-- HUD Overlay (Top Layer - Transparent) -->
     <androidx.constraintlayout.widget.ConstraintLayout
         android:id="@+id/hudOverlay"

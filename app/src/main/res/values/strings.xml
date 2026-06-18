@@ -41,4 +41,15 @@
 
     Version 1.0
     © 2024 Via Nova Android</string>
+
+    <!-- Road Sign Detection -->
+    <string name="detection_overlay_description">Road sign detections overlay</string>
+    <string name="detection_section_title">Road Sign Detection</string>
+    <string name="detection_enable_label">Enable Road Sign Detection</string>
+    <string name="detection_enable_description">Detect UAE road signs in real time during surveys</string>
+    <string name="detection_show_confidence_label">Show Confidence Scores</string>
+    <string name="detection_show_confidence_description">Display percentage next to each sign label</string>
+    <string name="detection_min_confidence_label">Minimum Confidence</string>
+    <string name="detection_min_confidence_help">Detections below this threshold are hidden. Higher = fewer false positives.</string>
+    <string name="detection_export_label">Export Detections</string>
 </resources>

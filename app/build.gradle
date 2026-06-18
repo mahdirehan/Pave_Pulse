@@ -3,6 +3,22 @@ plugins {
     id 'com.google.android.libraries.mapsplatform.secrets-gradle-plugin'
 }
 
+// Fail the build early if the TFLite model has not been placed in assets.
+// To generate it: yolo export model=best.pt format=tflite int8=True imgsz=320
+// Then: copy best_saved_model\best_int8.tflite app\src\main\assets\models\road_signs.tflite
+gradle.projectsEvaluated {
+    preBuild.doFirst {
+        def model = file("${projectDir}/src/main/assets/models/road_signs.tflite")
+        if (!model.exists()) {
+            throw new GradleException(
+                "road_signs.tflite is missing from app/src/main/assets/models/.\n" +
+                "Run: yolo export model=best.pt format=tflite int8=True imgsz=320\n" +
+                "Then copy: best_saved_model/best_int8.tflite -> app/src/main/assets/models/road_signs.tflite"
+            )
+        }
+    }
+}
+
 android {
     namespace 'com.example.vianovaandroid'
     compileSdk 34
@@ -40,6 +56,11 @@ android {
         }
     }
 
+    // Don't compress the .tflite model file - TFLite mmaps it directly from the apk.
+    // Compressing it would force a costly decompression to the cache dir on first launch.
+    androidResources {
+        noCompress 'tflite'
+    }
 
     configurations {
         all*.exclude group: 'org.json', module: 'json'
@@ -113,4 +134,10 @@ dependencies {
     
     // WorkManager for background processing
     implementation 'androidx.work:work-runtime:2.9.0'
+
+    // TensorFlow Lite for YOLO road sign detection
+    implementation 'org.tensorflow:tensorflow-lite:2.14.0'
+    implementation 'org.tensorflow:tensorflow-lite-support:0.4.4'
+    implementation 'org.tensorflow:tensorflow-lite-gpu:2.14.0'
+    implementation 'org.tensorflow:tensorflow-lite-gpu-delegate-plugin:0.4.4'
 }
