@@ -42,6 +42,7 @@ import androidx.work.WorkManager;
 import com.example.vianovaandroid.data.GpsPoint;
 import com.example.vianovaandroid.data.SupabaseClient;
 import com.example.vianovaandroid.data.SurveyData;
+import com.example.vianovaandroid.worker.DetectionCsvWorker;
 import com.example.vianovaandroid.worker.ImageZipWorker;
 import com.example.vianovaandroid.worker.VideoZipWorker;
 import com.google.android.gms.maps.model.LatLng;
@@ -567,6 +568,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             private final Button uploadToCloudButton;
             private final Button exportImagesButton;
             private final Button exportVideoButton;
+            private final Button exportDetectionsButton;
 
             ViewHolder(View view) {
                 super(view);
@@ -580,6 +582,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 uploadToCloudButton = view.findViewById(R.id.uploadToCloudButton);
                 exportImagesButton = view.findViewById(R.id.exportImagesButton);
                 exportVideoButton = view.findViewById(R.id.exportVideoButton);
+                exportDetectionsButton = view.findViewById(R.id.exportDetectionsButton);
             }
 
             void bind(SurveyData survey) {
@@ -598,10 +601,102 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 uploadToCloudButton.setOnClickListener(v -> SurveyHistoryActivity.this.uploadToCloud(survey));
                 exportImagesButton.setOnClickListener(v -> SurveyHistoryActivity.this.exportSurveyImages(survey));
                 exportVideoButton.setOnClickListener(v -> SurveyHistoryActivity.this.exportSurveyVideo(survey));
+                if (exportDetectionsButton != null) {
+                    exportDetectionsButton.setOnClickListener(v ->
+                            SurveyHistoryActivity.this.exportSurveyDetections(survey));
+                }
             }
         }
     }
     
+    // ==================== Detection CSV Export with WorkManager ====================
+
+    /**
+     * Export the survey's road sign detections to a CSV file via
+     * {@link DetectionCsvWorker}. Shows a progress dialog while the worker
+     * runs and a share sheet when it succeeds.
+     */
+    private void exportSurveyDetections(SurveyData survey) {
+        File detectionsJson = new File(getExternalFilesDir(null),
+                "surveys/" + survey.getSurveyId() + "/detections.json");
+        if (!detectionsJson.exists()) {
+            Toast.makeText(this,
+                    "No road sign detections recorded for this survey",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        ProgressDialog progressDialog = new ProgressDialog(this);
+        progressDialog.setTitle("Exporting Detections");
+        progressDialog.setMessage("Converting detections to CSV...");
+        progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        progressDialog.setMax(100);
+        progressDialog.setCancelable(false);
+        progressDialog.show();
+
+        Data inputData = new Data.Builder()
+                .putString(DetectionCsvWorker.KEY_SURVEY_ID, survey.getSurveyId())
+                .putString(DetectionCsvWorker.KEY_SURVEY_NAME, survey.getSurveyName())
+                .build();
+
+        OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(DetectionCsvWorker.class)
+                .setInputData(inputData)
+                .build();
+
+        WorkManager wm = WorkManager.getInstance(this);
+        wm.enqueue(request);
+        wm.getWorkInfoByIdLiveData(request.getId())
+                .observe(this, info -> {
+                    if (info == null) return;
+                    if (info.getState() == WorkInfo.State.RUNNING) {
+                        Data progress = info.getProgress();
+                        int pct = progress.getInt(DetectionCsvWorker.KEY_PROGRESS, 0);
+                        int rows = progress.getInt(DetectionCsvWorker.KEY_DETECTION_COUNT, 0);
+                        progressDialog.setProgress(pct);
+                        if (rows > 0) {
+                            progressDialog.setMessage("Wrote " + rows + " rows...");
+                        }
+                    } else if (info.getState() == WorkInfo.State.SUCCEEDED) {
+                        progressDialog.dismiss();
+                        String csvPath = info.getOutputData()
+                                .getString(DetectionCsvWorker.KEY_CSV_PATH);
+                        int count = info.getOutputData()
+                                .getInt(DetectionCsvWorker.KEY_DETECTION_COUNT, 0);
+                        if (csvPath != null) {
+                            Toast.makeText(this,
+                                    "Exported " + count + " detections",
+                                    Toast.LENGTH_SHORT).show();
+                            shareDetectionsCsv(new File(csvPath));
+                        }
+                    } else if (info.getState() == WorkInfo.State.FAILED) {
+                        progressDialog.dismiss();
+                        String error = info.getOutputData()
+                                .getString(DetectionCsvWorker.KEY_ERROR);
+                        Toast.makeText(this,
+                                "Export failed: " + (error != null ? error : "unknown error"),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+    }
+
+    /**
+     * Show the system share sheet with both "Save to Downloads" and direct
+     * share options for the produced CSV. Reuses the existing helpers so the
+     * file is exposed via FileProvider correctly.
+     */
+    private void shareDetectionsCsv(File csv) {
+        new AlertDialog.Builder(this)
+                .setTitle("Detections CSV ready")
+                .setMessage(csv.getName() + " (" + (csv.length() / 1024) + " KB)\n\n"
+                        + "Save to Downloads or share to another app?")
+                .setPositiveButton("Save to Downloads",
+                        (d, w) -> saveFileToDownloads(csv, "text/csv"))
+                .setNeutralButton("Share",
+                        (d, w) -> shareFile(csv, "text/csv", "Share Detections CSV"))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
     // ==================== Image Export with WorkManager ====================
     
     private void exportSurveyImages(SurveyData survey) {
@@ -713,12 +808,50 @@ public class SurveyHistoryActivity extends AppCompatActivity {
      *   <li>If multiple mp4s (rare watchdog-stop + restart case) -> enqueue
      *       {@link VideoZipWorker} and share/save the resulting zip.
      * </ul>
+     *
+     * <p>Sidecar files ({@code *.raw.mp4} backup copies and in-progress
+     * {@code *_overlay.mp4} files left behind by a failed rename in
+     * {@link com.example.vianovaandroid.worker.VideoOverlayWorker}) are excluded
+     * from the export list so the user always receives the correct finalized file.
+     *
+     * <p>If the overlay WorkManager job is still running for this survey, we
+     * surface a message and abort so the user doesn't download a partial file.
      */
     private void exportSurveyVideo(SurveyData survey) {
+        // Block export while the overlay worker is still encoding for this survey.
+        WorkManager wm = WorkManager.getInstance(this);
+        com.google.common.util.concurrent.ListenableFuture<java.util.List<WorkInfo>> future =
+                wm.getWorkInfosByTag(survey.getSurveyId());
+        try {
+            java.util.List<WorkInfo> infos = future.get();
+            for (WorkInfo info : infos) {
+                if (info.getState() == WorkInfo.State.RUNNING
+                        || info.getState() == WorkInfo.State.ENQUEUED) {
+                    new AlertDialog.Builder(this)
+                            .setTitle("Still Processing")
+                            .setMessage("The detection overlay is still being applied to this survey's video. " +
+                                    "Please wait a moment and try again.")
+                            .setPositiveButton("OK", null)
+                            .show();
+                    return;
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Could not query overlay worker state", e);
+            // Non-fatal: proceed with export even if we can't check worker state.
+        }
+
         File videosDir = new File(getExternalFilesDir(null),
                 "surveys/" + survey.getSurveyId() + "/videos");
+        // Exclude *.raw.mp4 backup copies and any leftover *_overlay.mp4 sidecars that
+        // were not successfully renamed over the original (failed-rename case in VideoOverlayWorker).
         File[] videos = videosDir.exists()
-                ? videosDir.listFiles((d, n) -> n.toLowerCase().endsWith(".mp4"))
+                ? videosDir.listFiles((d, n) -> {
+                    String lower = n.toLowerCase();
+                    return lower.endsWith(".mp4")
+                            && !lower.endsWith(".raw.mp4")
+                            && !lower.endsWith("_overlay.mp4");
+                })
                 : null;
         if (videos == null || videos.length == 0) {
             Toast.makeText(this, "No video found for this survey", Toast.LENGTH_SHORT).show();

@@ -45,6 +45,12 @@ public class SettingsActivity extends AppCompatActivity {
     public static final String KEY_VIDEO_QUALITY       = "video_quality"; // "FHD"|"HD"|"SD"
     public static final String DEFAULT_VIDEO_QUALITY   = "FHD";
 
+    // Road Sign Detection Preference Keys
+    public static final String KEY_ENABLE_DETECTION    = "enable_detection";
+    public static final String KEY_SHOW_CONFIDENCE     = "show_detection_confidence";
+    public static final String KEY_MIN_CONFIDENCE      = "min_detection_confidence";
+    public static final float  DEFAULT_MIN_CONFIDENCE  = 0.5f;
+
     private SharedPreferences calibrationPrefs;
     private SharedPreferences surveyPrefs;
     private Button calibrateButton;
@@ -68,6 +74,12 @@ public class SettingsActivity extends AppCompatActivity {
     private SwitchMaterial switchEnableVideoAudio;
     private RadioGroup    radioVideoQuality;
     private MaterialRadioButton radioVideoFhd, radioVideoHd, radioVideoSd;
+
+    // Road Sign Detection UI Elements
+    private SwitchMaterial switchEnableDetection;
+    private SwitchMaterial switchShowConfidence;
+    private Slider sliderMinConfidence;
+    private TextView textMinConfidenceValue;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -110,6 +122,9 @@ public class SettingsActivity extends AppCompatActivity {
 
         // --- Video Recording Settings ---
         setupVideoSettings();
+
+        // --- Road Sign Detection Settings ---
+        setupDetectionSettings();
 
         // --- Vehicle Type Setup ---
         setupVehicleTypeSpinner();
@@ -210,10 +225,74 @@ public class SettingsActivity extends AppCompatActivity {
         switchEnableVideoAudio.setAlpha(alpha);
         radioVideoQuality.setAlpha(alpha);
     }
+
+    /**
+     * Wire the road sign detection master toggle, the show-confidence toggle,
+     * and the minimum confidence slider. Sub-controls are greyed out when the
+     * master switch is off.
+     */
+    private void setupDetectionSettings() {
+        switchEnableDetection   = findViewById(R.id.switchEnableDetection);
+        switchShowConfidence    = findViewById(R.id.switchShowConfidence);
+        sliderMinConfidence     = findViewById(R.id.sliderMinConfidence);
+        textMinConfidenceValue  = findViewById(R.id.textMinConfidenceValue);
+
+        if (switchEnableDetection == null) {
+            // Layout doesn't include the detection section yet (e.g. older XML
+            // override). Skip silently rather than crashing.
+            return;
+        }
+
+        boolean detectionEnabled = surveyPrefs.getBoolean(KEY_ENABLE_DETECTION, true);
+        boolean showConfidence   = surveyPrefs.getBoolean(KEY_SHOW_CONFIDENCE, false);
+        float   minConfidence    = surveyPrefs.getFloat(KEY_MIN_CONFIDENCE, DEFAULT_MIN_CONFIDENCE);
+
+        // Snap to valid slider step to avoid IllegalStateException
+        minConfidence = snapToSliderStep(minConfidence, 0.3f, 0.9f, 0.05f);
+
+        switchEnableDetection.setChecked(detectionEnabled);
+        switchShowConfidence.setChecked(showConfidence);
+        sliderMinConfidence.setValue(minConfidence);
+        updateMinConfidenceText(minConfidence);
+        applyDetectionSubControlsEnabled(detectionEnabled);
+
+        switchEnableDetection.setOnCheckedChangeListener((b, isChecked) -> {
+            surveyPrefs.edit().putBoolean(KEY_ENABLE_DETECTION, isChecked).apply();
+            applyDetectionSubControlsEnabled(isChecked);
+        });
+
+        switchShowConfidence.setOnCheckedChangeListener((b, isChecked) ->
+                surveyPrefs.edit().putBoolean(KEY_SHOW_CONFIDENCE, isChecked).apply());
+
+        sliderMinConfidence.addOnChangeListener((slider, value, fromUser) -> {
+            updateMinConfidenceText(value);
+            if (fromUser) {
+                surveyPrefs.edit().putFloat(KEY_MIN_CONFIDENCE, value).apply();
+            }
+        });
+    }
+
+    private void updateMinConfidenceText(float value) {
+        if (textMinConfidenceValue != null) {
+            textMinConfidenceValue.setText(String.format(Locale.US,
+                    "%.0f%%", value * 100f));
+        }
+    }
+
+    private void applyDetectionSubControlsEnabled(boolean enabled) {
+        if (switchShowConfidence == null) return;
+        float alpha = enabled ? 1.0f : 0.4f;
+        switchShowConfidence.setEnabled(enabled);
+        switchShowConfidence.setAlpha(alpha);
+        sliderMinConfidence.setEnabled(enabled);
+        sliderMinConfidence.setAlpha(alpha);
+        if (textMinConfidenceValue != null) textMinConfidenceValue.setAlpha(alpha);
+    }
     
     private void setupCaptureIntervalSlider() {
         // Load saved interval or use default
         float savedInterval = surveyPrefs.getFloat(KEY_CAPTURE_INTERVAL, DEFAULT_CAPTURE_INTERVAL);
+        savedInterval = snapToSliderStep(savedInterval, 5f, 100f, 5f);
         sliderCaptureInterval.setValue(savedInterval);
         updateIntervalText(savedInterval);
         
@@ -273,9 +352,9 @@ public class SettingsActivity extends AppCompatActivity {
         float savedMin = surveyPrefs.getFloat(KEY_SPEED_MIN, 20f);
         float savedMax = surveyPrefs.getFloat(KEY_SPEED_MAX, 100f);
         
-        // Ensure values are valid for the slider
-        if (savedMin < 0) savedMin = 0;
-        if (savedMax > 120) savedMax = 120;
+        // Snap to valid slider steps
+        savedMin = snapToSliderStep(savedMin, 0f, 120f, 5f);
+        savedMax = snapToSliderStep(savedMax, 0f, 120f, 5f);
         if (savedMin >= savedMax) savedMin = savedMax - 5;
         
         sliderSpeedRange.setValues(savedMin, savedMax);
@@ -301,6 +380,10 @@ public class SettingsActivity extends AppCompatActivity {
 
         float savedAlpha = surveyPrefs.getFloat(KEY_IRI_ALPHA, 0.8f);
         float savedBeta = surveyPrefs.getFloat(KEY_IRI_BETA, 0.5f);
+
+        // Snap to valid slider steps
+        savedAlpha = snapToSliderStep(savedAlpha, 0f, 1f, 0.05f);
+        savedBeta = snapToSliderStep(savedBeta, 0f, 1f, 0.05f);
 
         sliderAlpha.setValue(savedAlpha);
         textAlphaValue.setText(String.format(Locale.US, "%.2f", savedAlpha));
@@ -355,5 +438,14 @@ public class SettingsActivity extends AppCompatActivity {
             return true;
         }
         return super.onOptionsItemSelected(item);
+    }
+
+    /**
+     * Snaps a value to the nearest valid slider step.
+     * Prevents IllegalStateException when setting slider values loaded from storage.
+     */
+    private float snapToSliderStep(float value, float valueFrom, float valueTo, float stepSize) {
+        float snapped = valueFrom + Math.round((value - valueFrom) / stepSize) * stepSize;
+        return Math.max(valueFrom, Math.min(valueTo, snapped));
     }
 }

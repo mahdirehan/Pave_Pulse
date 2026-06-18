@@ -23,8 +23,12 @@ import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.camera.core.CameraSelector;
+import androidx.camera.core.ImageAnalysis;
 import androidx.camera.core.ImageCapture;
+import androidx.camera.core.ImageProxy;
 import androidx.camera.core.Preview;
+import androidx.camera.core.resolutionselector.ResolutionSelector;
+import androidx.camera.core.resolutionselector.ResolutionStrategy;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.video.FallbackStrategy;
 import androidx.camera.video.FileOutputOptions;
@@ -42,10 +46,22 @@ import androidx.lifecycle.LifecycleService;
 
 import com.example.vianovaandroid.MainActivity;
 import com.example.vianovaandroid.R;
+import com.example.vianovaandroid.detection.Detection;
+import com.example.vianovaandroid.detection.ImageProxyConverter;
+import com.example.vianovaandroid.detection.YoloDetector;
 import com.google.common.util.concurrent.ListenableFuture;
 
+import android.graphics.Bitmap;
+import android.util.Size;
+
 import java.io.File;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * SurveyForegroundService - owns the CameraX session, the active video Recording,
@@ -73,6 +89,8 @@ public class SurveyForegroundService extends LifecycleService {
     public static final String EXTRA_VIDEO_ENABLED = "videoEnabled";
     public static final String EXTRA_AUDIO_ENABLED = "audioEnabled";
     public static final String EXTRA_VIDEO_QUALITY = "videoQuality"; // "FHD"|"HD"|"SD"
+    public static final String EXTRA_DETECTION_ENABLED = "detectionEnabled";
+    public static final String EXTRA_MIN_CONFIDENCE = "minConfidence";
 
     private static final String CHANNEL_RECORDING = "survey_recording";
     private static final String CHANNEL_STORAGE   = "survey_storage_alerts";
@@ -95,6 +113,26 @@ public class SurveyForegroundService extends LifecycleService {
     private Preview preview;
     private ImageCapture imageCapture;
     @Nullable private VideoCapture<Recorder> videoCapture;
+    @Nullable private ImageAnalysis imageAnalysis;
+
+    // ==================== Detection state ====================
+    @Nullable private YoloDetector yoloDetector;
+    @Nullable private ExecutorService detectionExecutor;
+    @Nullable private DetectionListener detectionListener;
+    private boolean detectionRequested = false;       // user setting
+    private boolean detectionAvailable = false;       // hardware allows 4-use-case bind
+    private float detectionMinConfidence = 0.5f;
+    @NonNull private volatile List<Detection> latestDetections = Collections.emptyList();
+    private final AtomicBoolean inferenceInFlight = new AtomicBoolean(false);
+    private volatile boolean detectorClosing = false;
+    // [DIAG] Counters for tracing frame-by-frame detection pipeline behavior.
+    private final AtomicLong framesReceived = new AtomicLong(0);
+    private final AtomicLong framesProcessed = new AtomicLong(0);
+    private final AtomicLong framesDroppedInFlight = new AtomicLong(0);
+    private volatile long lastSkipLogMs = 0L;
+    /** Track current GPS so detections can be geo-stamped without callbacks. */
+    private volatile double currentLatitude = 0.0;
+    private volatile double currentLongitude = 0.0;
 
     @Nullable private Recording activeRecording;
     @Nullable private File currentVideoFile;
@@ -109,6 +147,13 @@ public class SurveyForegroundService extends LifecycleService {
 
     /** True when the device or hardware combo could not bind VideoCapture; image-only mode. */
     private boolean videoUnsupported = false;
+    
+    /** 
+     * True when recording stop was explicitly requested by the user/fragment.
+     * Used to differentiate intentional stops from early finalize events (storage watchdog, etc.)
+     * so the service only self-stops when appropriate - not when the survey is still running.
+     */
+    private boolean stopRequested = false;
 
     @Nullable private VideoStateListener stateListener;
 
@@ -132,7 +177,29 @@ public class SurveyForegroundService extends LifecycleService {
         void onVideoUnsupported(String reason);
     }
 
+    /** Callback for live road-sign detection results. */
+    public interface DetectionListener {
+        /**
+         * Called on a background executor whenever a frame has finished inference.
+         * Implementations should marshal to the main thread before touching the UI.
+         */
+        void onDetections(@NonNull List<Detection> detections);
+
+        /** Called once if the detector could not be initialized (model load, hardware, etc). */
+        void onDetectionUnavailable(@NonNull String reason);
+    }
+
+    /**
+     * Callback for one-shot inference results invoked via {@link #detectOnBitmap}.
+     * Runs on the detection executor (same thread as analyzeFrame); caller should
+     * marshal to its own thread for IO/UI work.
+     */
+    public interface CaptureDetectionCallback {
+        void onResult(@NonNull List<Detection> detections);
+    }
+
     public void setStateListener(@Nullable VideoStateListener l) { this.stateListener = l; }
+    public void setDetectionListener(@Nullable DetectionListener l) { this.detectionListener = l; }
 
     @Nullable public Preview getPreview() { return preview; }
     @Nullable public ImageCapture getImageCapture() { return imageCapture; }
@@ -140,6 +207,72 @@ public class SurveyForegroundService extends LifecycleService {
     public boolean isRecording() { return activeRecording != null; }
     public boolean isPaused() { return videoPaused; }
     public long getRecordingStartMs() { return videoStartMs; }
+    public boolean isDetectionAvailable() { return detectionAvailable; }
+    @NonNull public List<Detection> getLatestDetections() { return latestDetections; }
+
+    /** Update GPS so detections produced after this point are geo-tagged correctly. */
+    public void updateLocation(double latitude, double longitude) {
+        this.currentLatitude = latitude;
+        this.currentLongitude = longitude;
+    }
+
+    /** Adjust confidence threshold at runtime (e.g. when user moves the slider). */
+    public void setMinConfidence(float threshold) {
+        this.detectionMinConfidence = threshold;
+        if (yoloDetector != null) yoloDetector.setConfidenceThreshold(threshold);
+    }
+
+    /**
+     * Run a one-shot YOLO inference on the supplied bitmap. Used by image capture
+     * so saved JPEGs get bounding boxes computed from the actual captured frame,
+     * not the stale {@link #latestDetections} cached from the lower-resolution
+     * ImageAnalysis pipeline.
+     *
+     * <p>The inference runs on {@link #detectionExecutor} (single-threaded), so it
+     * is naturally serialized with {@link #analyzeFrame} - the (non-thread-safe)
+     * {@link YoloDetector} instance is never accessed concurrently.
+     *
+     * <p>The callback is invoked on the detection executor; the caller is
+     * responsible for moving work to its own thread for IO/UI updates.
+     *
+     * @param bitmap   source frame (any size); the detector will rescale internally
+     * @param latitude GPS latitude to stamp on the detections, or 0 if unknown
+     * @param longitude GPS longitude to stamp on the detections, or 0 if unknown
+     * @param callback receives the resulting detections (empty list if detector
+     *                 is unavailable or inference fails)
+     */
+    public void detectOnBitmap(@NonNull final Bitmap bitmap,
+                               final double latitude,
+                               final double longitude,
+                               @NonNull final CaptureDetectionCallback callback) {
+        final ExecutorService exec = detectionExecutor;
+        final YoloDetector detector = yoloDetector;
+        if (exec == null || detector == null || detectorClosing || !detectionRequested) {
+            callback.onResult(Collections.<Detection>emptyList());
+            return;
+        }
+        exec.execute(new Runnable() {
+            @Override
+            public void run() {
+                if (detectorClosing) {
+                    callback.onResult(Collections.<Detection>emptyList());
+                    return;
+                }
+                YoloDetector d = yoloDetector;
+                if (d == null) {
+                    callback.onResult(Collections.<Detection>emptyList());
+                    return;
+                }
+                try {
+                    List<Detection> dets = d.detect(bitmap, latitude, longitude);
+                    callback.onResult(dets != null ? dets : Collections.<Detection>emptyList());
+                } catch (Throwable t) {
+                    Log.e(TAG, "detectOnBitmap failed", t);
+                    callback.onResult(Collections.<Detection>emptyList());
+                }
+            }
+        });
+    }
 
     /** Actual recorded duration excluding paused time. Drives the HUD timer. */
     public long getRecordingDurationMs() {
@@ -184,6 +317,13 @@ public class SurveyForegroundService extends LifecycleService {
             boolean videoEnabled = intent.getBooleanExtra(EXTRA_VIDEO_ENABLED, true);
             audioEnabledForSession = intent.getBooleanExtra(EXTRA_AUDIO_ENABLED, true);
             String quality       = intent.getStringExtra(EXTRA_VIDEO_QUALITY);
+            detectionRequested  = intent.getBooleanExtra(EXTRA_DETECTION_ENABLED, false);
+            detectionMinConfidence = intent.getFloatExtra(EXTRA_MIN_CONFIDENCE, 0.5f);
+
+            // Lazy-init the YOLO detector off the main thread so service start stays fast.
+            if (detectionRequested) {
+                bgHandler.post(this::initYoloDetectorBlocking);
+            }
             initCameraX(videoEnabled, quality);
         }
         return START_STICKY;
@@ -200,9 +340,39 @@ public class SurveyForegroundService extends LifecycleService {
     public void onDestroy() {
         Log.d(TAG, "Service onDestroy");
         stopRecording();
+
+        // Signal that detector is closing - this stops new inferences from starting
+        detectorClosing = true;
+
+        // Clear the analyzer first to stop receiving new frames
+        if (imageAnalysis != null) {
+            try { imageAnalysis.clearAnalyzer(); } catch (Exception ignored) {}
+        }
+
         if (cameraProvider != null) {
             try { cameraProvider.unbindAll(); }
             catch (Exception e) { Log.w(TAG, "unbindAll failed", e); }
+        }
+
+        // Wait for any in-flight inference to complete before closing detector
+        // This prevents native crash from freeing interpreter mid-inference
+        int waitAttempts = 0;
+        while (inferenceInFlight.get() && waitAttempts < 50) {
+            try { Thread.sleep(20); } catch (InterruptedException ignored) {}
+            waitAttempts++;
+        }
+        if (waitAttempts >= 50) {
+            Log.w(TAG, "Timeout waiting for inference to complete");
+        }
+
+        // Now safe to tear down detection resources
+        if (yoloDetector != null) {
+            try { yoloDetector.close(); } catch (Exception ignored) {}
+            yoloDetector = null;
+        }
+        if (detectionExecutor != null) {
+            detectionExecutor.shutdownNow();
+            detectionExecutor = null;
         }
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
@@ -251,20 +421,38 @@ public class SurveyForegroundService extends LifecycleService {
             videoCapture = VideoCapture.withOutput(recorder);
         }
 
+        // Build an ImageAnalysis use case for live YOLO inference. Targeting a
+        // moderate resolution (640x480) keeps memory + inference time low; the
+        // model itself downsamples to 320x320 internally.
+        if (detectionRequested) {
+            ResolutionSelector resolutionSelector = new ResolutionSelector.Builder()
+                    .setResolutionStrategy(new ResolutionStrategy(
+                            new Size(640, 480),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
+                    .build();
+            imageAnalysis = new ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                    .setResolutionSelector(resolutionSelector)
+                    .build();
+            if (detectionExecutor == null || detectionExecutor.isShutdown()) {
+                detectionExecutor = Executors.newSingleThreadExecutor();
+            }
+            imageAnalysis.setAnalyzer(detectionExecutor, this::analyzeFrame);
+        }
+
         CameraSelector selector = CameraSelector.DEFAULT_BACK_CAMERA;
 
         try {
             cameraProvider.unbindAll();
-            if (videoCapture != null) {
-                cameraProvider.bindToLifecycle(this, selector, preview, imageCapture, videoCapture);
-                Log.d(TAG, "Bound Preview + ImageCapture + VideoCapture");
-            } else {
-                cameraProvider.bindToLifecycle(this, selector, preview, imageCapture);
-                Log.d(TAG, "Bound Preview + ImageCapture (video disabled by user)");
-            }
+            // Build the use-case list dynamically, then peel off use cases on
+            // IllegalArgumentException so we degrade gracefully on devices that
+            // can't bind 4 use cases (Preview + ImageCapture + VideoCapture +
+            // ImageAnalysis).
+            tryBindWithFallback(selector);
         } catch (IllegalArgumentException ex) {
-            // Hardware/firmware can't combine all 3 - degrade to image-only and notify.
-            Log.w(TAG, "3-use-case bind failed, falling back to image-only", ex);
+            // Even after fallback, we couldn't bind anything useful.
+            Log.w(TAG, "All bind attempts failed, falling back to image-only", ex);
             videoUnsupported = true;
             videoCapture = null;
             try {
@@ -286,6 +474,208 @@ public class SurveyForegroundService extends LifecycleService {
         return Quality.FHD; // default
     }
 
+    /**
+     * Bind use cases with graceful degradation. CameraX device-level limits often
+     * cap "concurrent stream" sets at 3, so binding all 4 (Preview +
+     * ImageCapture + VideoCapture + ImageAnalysis) fails on many devices.
+     *
+     * <p>Order of preference:
+     * <ol>
+     *   <li>All 4 use cases (best UX: live overlay + video + still images)</li>
+     *   <li>Drop ImageAnalysis (still get live preview, video, and stills - but
+     *       no real-time detection. Detection still happens at image capture time.)</li>
+     *   <li>Drop VideoCapture (still get preview + stills + detection)</li>
+     *   <li>Just Preview + ImageCapture (most basic survey mode)</li>
+     * </ol>
+     */
+    private void tryBindWithFallback(CameraSelector selector) {
+        // Tier 1: try all four.
+        if (videoCapture != null && imageAnalysis != null) {
+            try {
+                cameraProvider.bindToLifecycle(this, selector,
+                        preview, imageCapture, videoCapture, imageAnalysis);
+                detectionAvailable = true;
+                Log.i(TAG, "Bound 4 use cases: Preview + ImageCapture + VideoCapture + ImageAnalysis");
+                return;
+            } catch (IllegalArgumentException ex) {
+                Log.w(TAG, "4-use-case bind failed: " + ex.getMessage());
+                // Fall through to tier 2.
+            }
+        }
+
+        // Tier 2: Preview + ImageCapture + VideoCapture (no live detection).
+        if (videoCapture != null) {
+            try {
+                cameraProvider.bindToLifecycle(this, selector,
+                        preview, imageCapture, videoCapture);
+                detectionAvailable = false;
+                if (imageAnalysis != null) {
+                    Log.w(TAG, "ImageAnalysis dropped - device cannot bind 4 use cases. "
+                            + "Detection will still run on captured images.");
+                    imageAnalysis = null;
+                    if (detectionListener != null) {
+                        detectionListener.onDetectionUnavailable(
+                                "Real-time detection unavailable on this device. "
+                                        + "Captured images will still be analyzed.");
+                    }
+                } else {
+                    Log.i(TAG, "Bound 3 use cases: Preview + ImageCapture + VideoCapture");
+                }
+                return;
+            } catch (IllegalArgumentException ex) {
+                Log.w(TAG, "Preview+IC+VC bind failed: " + ex.getMessage());
+                // Fall through to tier 3.
+            }
+        }
+
+        // Tier 3: drop VideoCapture instead of ImageAnalysis (when video unsupported but
+        // detection requested).
+        if (imageAnalysis != null) {
+            try {
+                cameraProvider.bindToLifecycle(this, selector,
+                        preview, imageCapture, imageAnalysis);
+                videoUnsupported = true;
+                videoCapture = null;
+                detectionAvailable = true;
+                if (stateListener != null) {
+                    stateListener.onVideoUnsupported(
+                            "Device cannot bind video alongside detection - continuing with images only");
+                }
+                Log.i(TAG, "Bound 3 use cases: Preview + ImageCapture + ImageAnalysis");
+                return;
+            } catch (IllegalArgumentException ex) {
+                Log.w(TAG, "Preview+IC+IA bind failed: " + ex.getMessage());
+                // Fall through to tier 4.
+            }
+        }
+
+        // Tier 4: minimal Preview + ImageCapture.
+        cameraProvider.bindToLifecycle(this, selector, preview, imageCapture);
+        videoUnsupported = (videoCapture != null);
+        videoCapture = null;
+        if (imageAnalysis != null) {
+            imageAnalysis = null;
+            detectionAvailable = false;
+            if (detectionListener != null) {
+                detectionListener.onDetectionUnavailable(
+                        "This device cannot run real-time detection.");
+            }
+        }
+        Log.i(TAG, "Bound 2 use cases: Preview + ImageCapture (minimal mode)");
+    }
+
+    // ==================== Detection ====================
+
+    /**
+     * Initialize the YOLO detector synchronously. Called from a background
+     * handler so we don't stall the service start. If init fails (model missing,
+     * GPU drivers broken, etc.) the detector is left null and we notify the listener.
+     */
+    @androidx.annotation.WorkerThread
+    private void initYoloDetectorBlocking() {
+        if (yoloDetector != null) return;
+        try {
+            YoloDetector det = new YoloDetector(getApplicationContext());
+            det.setConfidenceThreshold(detectionMinConfidence);
+            yoloDetector = det;
+            Log.i(TAG, "YoloDetector initialized (backend=" + det.getActiveBackend() + ")");
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to initialize YoloDetector", t);
+            yoloDetector = null;
+            detectionAvailable = false;
+            DetectionListener l = detectionListener;
+            if (l != null) {
+                l.onDetectionUnavailable("Could not load detection model: " + t.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Analyze a single frame from {@link ImageAnalysis}. Runs on the dedicated
+     * single-thread {@link #detectionExecutor} so {@code STRATEGY_KEEP_ONLY_LATEST}
+     * naturally drops frames whenever inference is slower than camera frame rate.
+     *
+     * <p>Per-frame allocation is bounded: only the converted bitmap and the
+     * returned detections list. The detector itself reuses ByteBuffers internally.
+     */
+    private void analyzeFrame(@NonNull ImageProxy image) {
+        try {
+            framesReceived.incrementAndGet();
+
+            if (detectorClosing || yoloDetector == null || videoPaused || !detectionRequested) {
+                // Skip silently in the steady-state. Rate-limit a single warning
+                // when frames are arriving but the detector is still warming up,
+                // so we don't hide pipeline issues entirely.
+                long now = System.currentTimeMillis();
+                if (now - lastSkipLogMs > 5000L) {
+                    lastSkipLogMs = now;
+                    Log.d(TAG, "analyzeFrame: skipping (closing=" + detectorClosing
+                            + ", detector=" + (yoloDetector != null)
+                            + ", paused=" + videoPaused
+                            + ", requested=" + detectionRequested + ")");
+                }
+                return;
+            }
+            if (!inferenceInFlight.compareAndSet(false, true)) {
+                // A previous frame is still being processed - skip this one.
+                framesDroppedInFlight.incrementAndGet();
+                return;
+            }
+            try {
+                // Double-check after acquiring the inference lock
+                if (detectorClosing || yoloDetector == null) {
+                    return;
+                }
+                Bitmap bitmap = ImageProxyConverter.toBitmap(image);
+                if (bitmap == null) {
+                    Log.w(TAG, "analyzeFrame: toBitmap returned null (fmt=" + image.getFormat() + ")");
+                    return;
+                }
+
+                List<Detection> dets;
+                YoloDetector detector = yoloDetector;
+                if (detector == null || detectorClosing) {
+                    bitmap.recycle();
+                    return;
+                }
+                try {
+                    dets = detector.detect(bitmap, currentLatitude, currentLongitude);
+                } finally {
+                    bitmap.recycle();
+                }
+
+                latestDetections = (dets != null) ? dets : Collections.<Detection>emptyList();
+
+                // Log once on first processed frame (proves pipeline is alive)
+                // and every 100 frames thereafter as a heartbeat. Skip all the
+                // empty-detection frames in between to keep logs clean.
+                long processed = framesProcessed.incrementAndGet();
+                int count = latestDetections.size();
+                if (processed == 1 || processed % 100 == 0) {
+                    Log.i(TAG, "Detection pipeline alive: processed=" + processed
+                            + ", lastInference=" + detector.getLastInferenceMs() + "ms"
+                            + ", dropped=" + framesDroppedInFlight.get()
+                            + ", lastDetections=" + count);
+                }
+
+                DetectionListener l = detectionListener;
+                if (l != null) {
+                    l.onDetections(latestDetections);
+                } else if (processed == 1) {
+                    Log.w(TAG, "analyzeFrame: no detection listener set - UI won't update");
+                }
+            } finally {
+                inferenceInFlight.set(false);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "analyzeFrame error", t);
+            inferenceInFlight.set(false);
+        } finally {
+            // Always close the proxy so CameraX delivers the next frame.
+            image.close();
+        }
+    }
+
     // ==================== Recording lifecycle ====================
 
     @SuppressLint("MissingPermission")
@@ -302,6 +692,9 @@ public class SurveyForegroundService extends LifecycleService {
             Log.w(TAG, "startRecording without surveyId");
             return;
         }
+        
+        // Reset the stop flag for the new recording session
+        stopRequested = false;
 
         File dir = new File(getExternalFilesDir(null), "surveys/" + currentSurveyId + "/videos");
         if (!dir.exists() && !dir.mkdirs()) {
@@ -368,6 +761,8 @@ public class SurveyForegroundService extends LifecycleService {
 
     public void stopRecording() {
         if (activeRecording == null) return;
+        // Mark this as an intentional stop so onVideoEvent knows to tear down the service
+        stopRequested = true;
         // Account for paused interval if stopped while paused.
         if (videoPaused && videoPauseStartMs > 0) {
             videoTotalPausedMs += System.currentTimeMillis() - videoPauseStartMs;
@@ -380,7 +775,7 @@ public class SurveyForegroundService extends LifecycleService {
             Log.w(TAG, "Recording.stop failed", e);
         }
         activeRecording = null;
-        Log.d(TAG, "Recording stop requested");
+        Log.d(TAG, "Recording stop requested (intentional)");
     }
 
     /** Stop recording (if any) AND the service itself. Idempotent. */
@@ -464,12 +859,18 @@ public class SurveyForegroundService extends LifecycleService {
                 stateListener.onVideoRecordingStopped(!hasError, absPath, durationMs, sizeBytes);
             }
 
-            // Tear down the service - the survey itself may still be running for image capture,
-            // but the video subsystem is done. NOTE: in current design we treat video lifecycle ==
-            // service lifecycle, so the survey is also stopping. SurveyManager.stopSurvey() will
-            // call stopService() which is idempotent with our self-stop here.
-            stopForegroundCompat();
-            stopSelf();
+            // Only tear down the service if this was an intentional stop requested by the user/fragment.
+            // Early finalize events (storage watchdog, file size limit, etc.) should NOT stop the 
+            // service - the survey may still need the camera for image capture.
+            if (stopRequested) {
+                Log.d(TAG, "Intentional stop - tearing down service");
+                stopForegroundCompat();
+                stopSelf();
+            } else {
+                // Early finalize (e.g., storage limit reached) - keep service alive for image capture.
+                // The survey can continue without video recording.
+                Log.w(TAG, "Video finalized early (not intentional stop) - service staying alive for image capture");
+            }
         }
     }
 
@@ -592,6 +993,8 @@ public class SurveyForegroundService extends LifecycleService {
     /**
      * Start the foreground service with the given survey configuration.
      * Pulls video-related preferences from {@link android.content.SharedPreferences}.
+     *
+     * <p>Backwards-compatible overload: detection defaults to disabled.
      */
     public static void startFor(@NonNull Context ctx,
                                 @NonNull String surveyId,
@@ -599,6 +1002,21 @@ public class SurveyForegroundService extends LifecycleService {
                                 boolean videoEnabled,
                                 boolean audioEnabled,
                                 @NonNull String videoQuality) {
+        startFor(ctx, surveyId, surveyName, videoEnabled, audioEnabled, videoQuality,
+                /*detectionEnabled=*/ false, /*minConfidence=*/ 0.5f);
+    }
+
+    /**
+     * Start the foreground service with detection settings included.
+     */
+    public static void startFor(@NonNull Context ctx,
+                                @NonNull String surveyId,
+                                @NonNull String surveyName,
+                                boolean videoEnabled,
+                                boolean audioEnabled,
+                                @NonNull String videoQuality,
+                                boolean detectionEnabled,
+                                float minConfidence) {
         Intent i = new Intent(ctx, SurveyForegroundService.class);
         i.setAction(ACTION_START);
         i.putExtra(EXTRA_SURVEY_ID, surveyId);
@@ -606,6 +1024,8 @@ public class SurveyForegroundService extends LifecycleService {
         i.putExtra(EXTRA_VIDEO_ENABLED, videoEnabled);
         i.putExtra(EXTRA_AUDIO_ENABLED, audioEnabled);
         i.putExtra(EXTRA_VIDEO_QUALITY, videoQuality);
+        i.putExtra(EXTRA_DETECTION_ENABLED, detectionEnabled);
+        i.putExtra(EXTRA_MIN_CONFIDENCE, minConfidence);
         ContextCompat.startForegroundService(ctx, i);
     }
 }

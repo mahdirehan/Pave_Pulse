@@ -45,11 +45,21 @@ import androidx.fragment.app.Fragment;
 
 import com.example.vianovaandroid.R;
 import com.example.vianovaandroid.SettingsActivity;
+import com.example.vianovaandroid.detection.Detection;
+import com.example.vianovaandroid.detection.DetectionOverlayDrawer;
+import com.example.vianovaandroid.detection.DetectionOverlayView;
 import com.example.vianovaandroid.survey.SurveyForegroundService;
 import com.example.vianovaandroid.survey.SurveyManager;
 import com.google.android.material.button.MaterialButton;
 
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -77,6 +87,7 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
 
     // ==================== UI Elements ====================
     private PreviewView cameraPreview;
+    private DetectionOverlayView detectionOverlay;
     private TextView textSpeed;
     private TextView textDistance;
     private TextView textDuration;
@@ -121,6 +132,13 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     private boolean stopRequested   = false; // true once user taps STOP - delays final teardown until Finalize
     private final ExecutorService ioExec = Executors.newSingleThreadExecutor();
 
+    // ==================== Detection state ====================
+    private boolean detectionEnabled = false;
+    private boolean showDetectionConfidence = false;
+    private float minDetectionConfidence = 0.5f;
+    /** Latest detections from ImageAnalysis - drawn onto captured JPEGs. */
+    private volatile List<Detection> latestDetections = Collections.emptyList();
+
     // ==================== Foreground service binding ====================
     @Nullable private SurveyForegroundService boundService;
     private boolean isBound = false;
@@ -137,6 +155,11 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
 
             // Listen for video state transitions to drive the HUD and stop coordination.
             boundService.setStateListener(videoStateListener);
+
+            // Listen for detection results.
+            if (detectionEnabled) {
+                boundService.setDetectionListener(detectionListener);
+            }
         }
 
         @Override
@@ -144,6 +167,46 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
             Log.d(TAG, "SurveyForegroundService disconnected");
             boundService = null;
             isBound = false;
+        }
+    };
+
+    /**
+     * Receive YOLO detection results from the service. Runs on the detection
+     * executor, so we marshal back to the main thread to update the overlay.
+     * Detections are also forwarded to {@link SurveyManager} for metadata logging.
+     */
+    private final SurveyForegroundService.DetectionListener detectionListener =
+            new SurveyForegroundService.DetectionListener() {
+        @Override
+        public void onDetections(@NonNull List<Detection> detections) {
+            // Cache for use by the next image capture.
+            latestDetections = detections;
+
+            // NOTE: Do NOT log live-stream detections here. Detections are logged
+            // per captured image (with imageReference) in onImageCaptureSucceeded so
+            // every CSV row maps 1-to-1 with a saved JPEG. Logging here would produce
+            // duplicate null-imageReference rows at 5–30 fps for every sign the live
+            // analyzer sees, inflating the detection count in the exported CSV/Excel.
+
+            // Update the on-screen overlay on the UI thread.
+            postOnUi(() -> {
+                if (detectionOverlay != null) {
+                    detectionOverlay.setDetections(detections);
+                }
+            });
+        }
+
+        @Override
+        public void onDetectionUnavailable(@NonNull String reason) {
+            postOnUi(() -> {
+                if (getContext() != null) {
+                    Toast.makeText(requireContext(),
+                            "Sign detection: " + reason, Toast.LENGTH_LONG).show();
+                }
+                if (detectionOverlay != null) {
+                    detectionOverlay.clear();
+                }
+            });
         }
     };
 
@@ -225,6 +288,11 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         videoQuality = prefs.getString(SettingsActivity.KEY_VIDEO_QUALITY,
                 SettingsActivity.DEFAULT_VIDEO_QUALITY);
         imageCaptureEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_IMAGE_CAPTURE, true);
+
+        // Detection preferences (default ON so users discover the feature)
+        detectionEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_DETECTION, true);
+        showDetectionConfidence = prefs.getBoolean(SettingsActivity.KEY_SHOW_CONFIDENCE, false);
+        minDetectionConfidence = prefs.getFloat(SettingsActivity.KEY_MIN_CONFIDENCE, 0.5f);
     }
 
     @Nullable
@@ -305,7 +373,8 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
 
         // 2. Start the foreground service. It owns CameraX and (optionally) the video Recording.
         SurveyForegroundService.startFor(requireContext(),
-                surveyId, surveyName, videoEnabled, audioEnabled, videoQuality);
+                surveyId, surveyName, videoEnabled, audioEnabled, videoQuality,
+                detectionEnabled, minDetectionConfidence);
         serviceStarted = true;
 
         // 3. Bind to the service so we can get the Preview + ImageCapture handles.
@@ -329,6 +398,10 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
 
     private void initializeViews(View view) {
         cameraPreview     = view.findViewById(R.id.cameraPreview);
+        detectionOverlay  = view.findViewById(R.id.detectionOverlay);
+        if (detectionOverlay != null) {
+            detectionOverlay.setShowConfidence(showDetectionConfidence);
+        }
         textSpeed         = view.findViewById(R.id.textSpeed);
         textDistance      = view.findViewById(R.id.textDistance);
         textDuration      = view.findViewById(R.id.textDuration);
@@ -487,6 +560,17 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     /**
      * Capture and save an image using the service-owned ImageCapture. Filename includes
      * timestamp + GPS coords + accuracy so it can be matched to interval segments.
+     *
+     * <p>When detection is enabled we always capture to memory, run a fresh YOLO
+     * inference on the actual captured frame, then burn the resulting boxes +
+     * labels into the JPEG before writing. This avoids the stale-cache problem
+     * where {@link #latestDetections} (from the 640x480 analysis pipeline) does
+     * not match what's in the higher-resolution capture - either because no
+     * recent analysis frame contained signs, or because the camera moved
+     * between the last analysis frame and this capture.
+     *
+     * <p>When detection is disabled we use the fast direct-to-disk path with no
+     * decode/encode overhead.
      */
     private void captureAndSaveImage(Location location, String surveyId) {
         ImageCapture imageCapture = boundService != null ? boundService.getImageCapture() : null;
@@ -509,34 +593,199 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
                 location.getLongitude(),
                 location.getAccuracy());
 
-        File photoFile = new File(imagesDir, filename);
+        final File photoFile = new File(imagesDir, filename);
 
-        ImageCapture.OutputFileOptions outputOptions =
-                new ImageCapture.OutputFileOptions.Builder(photoFile).build();
-
-        imageCapture.takePicture(outputOptions,
-                ContextCompat.getMainExecutor(requireContext()),
-                new ImageCapture.OnImageSavedCallback() {
-                    @Override
-                    public void onImageSaved(@NonNull ImageCapture.OutputFileResults output) {
-                        imagesCaptured++;
-                        surveyManager.incrementImagesCaptured();
-                        Log.d(TAG, String.format("Image captured: %s (total: %d)",
-                                filename, imagesCaptured));
-                        provideCaptureFeedback();
-                        updateImageStats();
-                    }
-
-                    @Override
-                    public void onError(@NonNull ImageCaptureException exception) {
-                        captureErrorCount++;
-                        Log.e(TAG, "Image capture failed: " + exception.getMessage(), exception);
-                        if (isTransientError(exception) && captureErrorCount < MAX_RETRY_COUNT) {
-                            new Handler(Looper.getMainLooper()).postDelayed(
-                                    () -> captureAndSaveImage(location, surveyId), 1000);
+        if (!detectionEnabled) {
+            // Fast path: write straight to disk via OutputFileOptions.
+            ImageCapture.OutputFileOptions outputOptions =
+                    new ImageCapture.OutputFileOptions.Builder(photoFile).build();
+            final Location capturedLoc = location; // Capture for callback
+            imageCapture.takePicture(outputOptions,
+                    ContextCompat.getMainExecutor(requireContext()),
+                    new ImageCapture.OnImageSavedCallback() {
+                        @Override
+                        public void onImageSaved(@NonNull ImageCapture.OutputFileResults output) {
+                            onImageCaptureSucceeded(filename, Collections.<Detection>emptyList(), capturedLoc);
                         }
+
+                        @Override
+                        public void onError(@NonNull ImageCaptureException exception) {
+                            onImageCaptureFailed(exception, location, surveyId);
+                        }
+                    });
+            return;
+        }
+
+        // Detection-enabled path: capture to memory, run fresh YOLO on the actual
+        // captured frame, draw boxes, then write JPEG ourselves.
+        imageCapture.takePicture(ioExec, new ImageCapture.OnImageCapturedCallback() {
+            @Override
+            public void onCaptureSuccess(@NonNull androidx.camera.core.ImageProxy image) {
+                final Bitmap base;
+                try {
+                    base = imageProxyToJpegBitmap(image);
+                } finally {
+                    image.close();
+                }
+                if (base == null) {
+                    postOnUi(() -> Log.w(TAG, "Bitmap conversion failed for " + filename));
+                    return;
+                }
+                annotateAndSaveCapture(base, photoFile, filename, location);
+            }
+
+            @Override
+            public void onError(@NonNull ImageCaptureException exception) {
+                postOnUi(() -> onImageCaptureFailed(exception, location, surveyId));
+            }
+        });
+    }
+
+    /**
+     * Run a one-shot YOLO inference on the captured bitmap, draw detections onto
+     * a copy, and write the result as JPEG. Bitmap lifecycle is managed across
+     * thread hops: ioExec -> detectionExecutor (via service) -> ioExec.
+     */
+    private void annotateAndSaveCapture(@NonNull final Bitmap captured,
+                                        @NonNull final File photoFile,
+                                        @NonNull final String filename,
+                                        @NonNull final Location location) {
+        if (boundService == null) {
+            // Service vanished between trigger and now. Use the most recent live-stream
+            // detections as a best-effort fallback so the image is still annotated.
+            List<Detection> fallback = latestDetections;
+            Log.d(TAG, "annotateAndSaveCapture: no service, using latestDetections as fallback (count=" + fallback.size() + ")");
+            ioExec.execute(() -> drawAndWriteCapture(captured, fallback, photoFile, filename, location));
+            return;
+        }
+
+        boundService.detectOnBitmap(captured, location.getLatitude(), location.getLongitude(),
+                new SurveyForegroundService.CaptureDetectionCallback() {
+                    @Override
+                    public void onResult(@NonNull List<Detection> freshDetections) {
+                        // If the fresh inference returned nothing (model unavailable, GPU busy,
+                        // etc.) fall back to the most recent live-stream detections so the
+                        // saved JPEG is not left unannotated when signs were visible on screen.
+                        List<Detection> toUse = freshDetections;
+                        if (toUse.isEmpty() && !latestDetections.isEmpty()) {
+                            toUse = latestDetections;
+                            Log.d(TAG, "annotateAndSaveCapture: fresh inference empty, using latestDetections (count=" + toUse.size() + ")");
+                        }
+                        Log.d(TAG, "annotateAndSaveCapture: saving with " + toUse.size() + " detection(s) for " + filename);
+                        final List<Detection> detsForDraw = toUse;
+                        // Hop back to ioExec so drawing + IO don't run on the
+                        // single-threaded detection executor (which would block
+                        // the live analysis pipeline).
+                        ioExec.execute(() -> drawAndWriteCapture(
+                                captured, detsForDraw, photoFile, filename, location));
                     }
                 });
+    }
+
+    /** Final stage: draw boxes onto bitmap, write JPEG, recycle, notify UI. Runs on ioExec. */
+    private void drawAndWriteCapture(@NonNull Bitmap captured,
+                                     @NonNull List<Detection> detections,
+                                     @NonNull File photoFile,
+                                     @NonNull String filename,
+                                     @NonNull Location location) {
+        try {
+            Bitmap annotated = drawDetectionsOnBitmap(captured, detections);
+            boolean wrote = writeJpegToFile(annotated, photoFile, /*quality=*/ 85);
+            if (annotated != captured) annotated.recycle();
+            captured.recycle();
+
+            if (wrote) {
+                final Location capturedLoc = location; // Capture for callback
+                postOnUi(() -> onImageCaptureSucceeded(filename, detections, capturedLoc));
+            } else {
+                postOnUi(() -> Log.e(TAG, "Failed to write annotated JPEG: " + filename));
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Error annotating capture " + filename, t);
+            if (!captured.isRecycled()) captured.recycle();
+        }
+    }
+
+    private void onImageCaptureSucceeded(String filename, List<Detection> detsAtCapture, 
+                                         @Nullable Location capturedLocation) {
+        imagesCaptured++;
+        // Use the new confirmation method which updates lastCaptureLocation only on success
+        if (capturedLocation != null) {
+            surveyManager.confirmImageCaptureSuccess(capturedLocation);
+        } else {
+            // Fallback for cases where location isn't available (shouldn't happen normally)
+            surveyManager.confirmImageCaptureSuccess(null);
+        }
+        // Reset error count on successful capture so we get fresh retries for future errors
+        captureErrorCount = 0;
+        
+        Log.d(TAG, String.format("Image captured: %s (total: %d)", filename, imagesCaptured));
+        // Re-stamp the most recent detections with the image filename so the
+        // CSV export can link rows back to the image they belong to.
+        if (surveyManager != null && detsAtCapture != null && !detsAtCapture.isEmpty()) {
+            surveyManager.logDetections(detsAtCapture, filename);
+        }
+        provideCaptureFeedback();
+        updateImageStats();
+    }
+
+    private void onImageCaptureFailed(ImageCaptureException exception, Location location,
+                                       String surveyId) {
+        captureErrorCount++;
+        Log.e(TAG, "Image capture failed: " + exception.getMessage(), exception);
+        if (isTransientError(exception) && captureErrorCount < MAX_RETRY_COUNT) {
+            new Handler(Looper.getMainLooper()).postDelayed(
+                    () -> captureAndSaveImage(location, surveyId), 1000);
+        }
+    }
+
+    /**
+     * Pull JPEG bytes out of an {@link androidx.camera.core.ImageProxy} (which
+     * uses {@code ImageFormat.JPEG} for {@code OnImageCapturedCallback}) and
+     * decode into a software Bitmap that we can mutate.
+     */
+    @Nullable
+    private static Bitmap imageProxyToJpegBitmap(@NonNull androidx.camera.core.ImageProxy image) {
+        if (image.getFormat() != android.graphics.ImageFormat.JPEG) {
+            // Some devices return YUV here - use the converter.
+            return com.example.vianovaandroid.detection.ImageProxyConverter.toBitmap(image);
+        }
+        java.nio.ByteBuffer buffer = image.getPlanes()[0].getBuffer();
+        byte[] bytes = new byte[buffer.remaining()];
+        buffer.get(bytes);
+        Bitmap raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+        if (raw == null) return null;
+        int rotation = image.getImageInfo().getRotationDegrees();
+        if (rotation != 0) {
+            android.graphics.Matrix m = new android.graphics.Matrix();
+            m.postRotate(rotation);
+            Bitmap rotated = Bitmap.createBitmap(raw, 0, 0,
+                    raw.getWidth(), raw.getHeight(), m, true);
+            if (rotated != raw) raw.recycle();
+            return rotated;
+        }
+        return raw;
+    }
+
+    /**
+     * Draw bounding boxes + labels for each detection onto a copy of the source
+     * bitmap. Delegates to {@link DetectionOverlayDrawer} so the live preview,
+     * saved JPEGs, and the rendered MP4 all use identical styling.
+     */
+    @NonNull
+    private Bitmap drawDetectionsOnBitmap(@NonNull Bitmap src,
+                                          @NonNull List<Detection> detections) {
+        return DetectionOverlayDrawer.drawOnBitmap(src, detections, showDetectionConfidence);
+    }
+
+    private static boolean writeJpegToFile(@NonNull Bitmap bitmap,
+                                           @NonNull File outFile, int quality) {
+        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+            return bitmap.compress(Bitmap.CompressFormat.JPEG, quality, fos);
+        } catch (IOException e) {
+            Log.e(TAG, "writeJpegToFile failed", e);
+            return false;
+        }
     }
 
     private boolean isTransientError(ImageCaptureException exception) {
@@ -687,7 +936,11 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
 
     @Override
     public void onLocationUpdate(double lat, double lng, float accuracy) {
-        // Surfaced via onGpsSignalUpdate.
+        // Surfaced via onGpsSignalUpdate, but also forward to the service so
+        // detections produced after this point are geo-tagged correctly.
+        if (boundService != null) {
+            boundService.updateLocation(lat, lng);
+        }
     }
 
     @Override
@@ -741,11 +994,26 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
             Log.d(TAG, "Image capture skipped (disabled in settings)");
             return;
         }
+        // Check if camera service is ready - handles race condition where GPS
+        // arrives before camera binding completes
+        if (!isCameraReady()) {
+            Log.w(TAG, "Image capture skipped (camera not ready yet - service may still be binding)");
+            return;
+        }
         if (!checkStorageAvailability()) {
             Log.w(TAG, "Image capture skipped due to low storage");
             return;
         }
         captureAndSaveImage(location, surveyId);
+    }
+    
+    /**
+     * Check if the camera service is bound and ImageCapture is available.
+     * This helps handle the race condition where early GPS fixes arrive
+     * before the camera service has finished binding.
+     */
+    private boolean isCameraReady() {
+        return boundService != null && boundService.getImageCapture() != null;
     }
 
     // ==================== Lifecycle ====================

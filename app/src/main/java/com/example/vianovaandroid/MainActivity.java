@@ -20,9 +20,18 @@ import androidx.fragment.app.FragmentTransaction;
 
 import com.example.vianovaandroid.data.Survey;
 import com.example.vianovaandroid.data.SurveyDatabase;
+import com.example.vianovaandroid.detection.DetectionMetadata;
 import com.example.vianovaandroid.survey.SurveyManager;
 import com.example.vianovaandroid.ui.home.HomeFragment;
 import com.example.vianovaandroid.ui.survey.ActiveSurveyFragment;
+import com.example.vianovaandroid.worker.VideoOverlayWorker;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+
+import androidx.work.Data;
+import androidx.work.ExistingWorkPolicy;
+import androidx.work.OneTimeWorkRequest;
+import androidx.work.WorkManager;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -376,6 +385,15 @@ public class MainActivity extends AppCompatActivity
                 metadata.put("averageVerticalAccelerationMss", result.avgIRI); // Mapping avgIRI to this field
                 metadata.put("averageIRI", result.avgIRI);
                 metadata.put("maxIRI", result.maxIRI);
+                
+                // ==================== Video Metadata ====================
+                // Include video info if a video was successfully recorded
+                if (result.hasVideo()) {
+                    metadata.put("videoPath", result.videoFilePath);
+                    metadata.put("videoDurationMs", result.videoDurationMs);
+                    metadata.put("videoSizeBytes", result.videoSizeBytes);
+                    Log.d(TAG, "Video metadata added: " + result.videoFilePath);
+                }
 
                 // ==================== Interval Segments Construction ====================
                 JSONArray intervalsArray = new JSONArray();
@@ -444,6 +462,23 @@ public class MainActivity extends AppCompatActivity
                 }
                 
                 metadata.put("intervals", intervalsArray);
+                
+                // ==================== IRI Readings with GPS Coordinates ====================
+                // Each entry represents a ~1 second IRI window with its GPS position
+                JSONArray iriReadingsArr = new JSONArray();
+                for (SurveyManager.IRISegment reading : result.iriReadings) {
+                    JSONObject iriObj = new JSONObject();
+                    iriObj.put("id", reading.id);
+                    iriObj.put("timestamp", isoFormat.format(new Date(reading.timestamp)));
+                    iriObj.put("latitude", reading.latitude);
+                    iriObj.put("longitude", reading.longitude);
+                    iriObj.put("eIRI", reading.eIRI);
+                    iriObj.put("distanceKm", reading.distanceKm);
+                    iriReadingsArr.put(iriObj);
+                }
+                metadata.put("iriReadings", iriReadingsArr);
+                
+                Log.d(TAG, "IRI readings with GPS: " + iriReadingsArr.length() + " entries");
 
                 File metadataFile = new File(surveyDir, "metadata.json");
                 try (FileOutputStream fos = new FileOutputStream(metadataFile);
@@ -454,8 +489,17 @@ public class MainActivity extends AppCompatActivity
                 
                 Log.d(TAG, "Survey metadata saved to JSON: " + metadataFile.getAbsolutePath());
 
+                // Save road sign detections to a sidecar JSON. Skipped silently
+                // if detection was disabled or no signs were seen during the survey.
+                saveDetectionsJson(surveyDir,
+                        SurveyManager.getInstance(this).getDetectionLog());
+
                 // Generate KML
                 generateKml(result, surveyDir);
+
+                // Bake detection overlays into the recorded mp4 in the background.
+                // The worker is a no-op when there's no video or no detections.
+                scheduleVideoOverlayProcessing(result.surveyId, result.surveyName);
 
             } catch (Exception e) {
                 Log.e(TAG, "Error saving survey", e);
@@ -464,6 +508,61 @@ public class MainActivity extends AppCompatActivity
                 );
             }
         });
+    }
+
+    /**
+     * Enqueue a {@link VideoOverlayWorker} to burn detection boxes + labels into
+     * the survey's mp4. Runs asynchronously after the survey is saved so the
+     * user can navigate away immediately; processing typically takes seconds
+     * to tens of seconds depending on video length and device.
+     *
+     * <p>Uses {@link ExistingWorkPolicy#KEEP} so accidentally enqueuing twice
+     * for the same survey is a no-op rather than a double-encode.
+     */
+    private void scheduleVideoOverlayProcessing(@NonNull String surveyId,
+                                                @androidx.annotation.Nullable String surveyName) {
+        Data input = new Data.Builder()
+                .putString(VideoOverlayWorker.KEY_SURVEY_ID, surveyId)
+                .putString(VideoOverlayWorker.KEY_SURVEY_NAME, surveyName)
+                .build();
+
+        OneTimeWorkRequest req = new OneTimeWorkRequest.Builder(VideoOverlayWorker.class)
+                .setInputData(input)
+                .addTag("video_overlay")
+                .addTag(surveyId)
+                .build();
+
+        WorkManager.getInstance(getApplicationContext())
+                .enqueueUniqueWork(
+                        "video_overlay_" + surveyId,
+                        ExistingWorkPolicy.KEEP,
+                        req);
+        Log.d(TAG, "Enqueued video overlay worker for survey " + surveyId);
+    }
+
+    /**
+     * Persist the in-memory detection log to {@code <surveyDir>/detections.json}.
+     * Pretty-printed Gson output keeps the file human-readable and easy to diff.
+     * No-ops when the log is empty (detection disabled or nothing seen).
+     */
+    private void saveDetectionsJson(File surveyDir, List<DetectionMetadata> detections) {
+        if (detections == null || detections.isEmpty()) {
+            Log.d(TAG, "No detections to save (log empty)");
+            return;
+        }
+        try {
+            File detectionsFile = new File(surveyDir, "detections.json");
+            Gson gson = new GsonBuilder().setPrettyPrinting().create();
+            try (FileOutputStream fos = new FileOutputStream(detectionsFile);
+                 OutputStreamWriter writer = new OutputStreamWriter(fos, StandardCharsets.UTF_8)) {
+                gson.toJson(detections, writer);
+                writer.flush();
+            }
+            Log.d(TAG, "Saved " + detections.size() + " detections to "
+                    + detectionsFile.getAbsolutePath());
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to save detections.json", e);
+        }
     }
 
     private void generateKml(SurveyManager.SurveyResult result, File surveyDir) {

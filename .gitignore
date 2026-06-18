@@ -13,3 +13,11 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Local Python / ML training artifacts (not shipped with the app)
+venv312/
+best.onnx
+best.pt
+best_saved_model/
+calibration_image_sample_data_20x128x128x3_float32.npy
+data.yaml
