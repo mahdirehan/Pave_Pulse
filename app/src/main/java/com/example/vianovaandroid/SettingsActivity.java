@@ -25,8 +25,10 @@ import java.util.Locale;
 
 public class SettingsActivity extends AppCompatActivity {
     private static final String PREFS_SURVEY_SETTINGS = "survey_settings";
-    private static final String KEY_CAPTURE_INTERVAL = "capture_interval_meters";
+    public static final String KEY_CAPTURE_INTERVAL = "capture_interval_meters";
     private static final float DEFAULT_CAPTURE_INTERVAL = 5.0f;
+    public static final String KEY_IRI_INTERVAL_METERS = "iri_interval_meters";
+    private static final float DEFAULT_IRI_INTERVAL_METERS = 10f;
     
     // New Preference Keys
     private static final String KEY_VEHICLE_TYPE = "vehicle_type";
@@ -36,8 +38,29 @@ public class SettingsActivity extends AppCompatActivity {
     private static final String KEY_IRI_BETA = "iri_beta";
     private static final String KEY_KEEP_SCREEN_ON = "keep_screen_on";
 
+    // IRI Calibration Preference Keys (LCMS alignment)
+    private static final String KEY_NOISE_THRESHOLD = "noise_threshold";
+    private static final String KEY_IRI_CALIBRATION_FACTOR = "iri_calibration_factor";
+    private static final String KEY_IRI_BASELINE_OFFSET = "iri_baseline_offset";
+    private static final String KEY_GRAVITY_FILTER_ALPHA = "gravity_filter_alpha";
+    
+    // IRI Calibration Default Values
+    private static final float DEFAULT_NOISE_THRESHOLD = 0.10f;
+    private static final float DEFAULT_CALIBRATION_FACTOR = 0.80f;
+    private static final float DEFAULT_BASELINE_OFFSET = 0.0f;
+    private static final float DEFAULT_GRAVITY_FILTER_ALPHA = 0.90f;
+    private static final float DEFAULT_IRI_ALPHA = 0.80f;
+    private static final float DEFAULT_IRI_BETA = 0.30f;
+
     // Image Capture Preference Keys
     public static final String KEY_ENABLE_IMAGE_CAPTURE = "enable_image_capture";
+
+    // Auto-Pause Preference Keys
+    public static final String KEY_AUTO_PAUSE_ENABLED = "auto_pause_enabled";
+    public static final String KEY_AUTO_PAUSE_DWELL_SECONDS = "auto_pause_dwell_seconds";
+    public static final int DEFAULT_AUTO_PAUSE_DWELL_SECONDS = 3;
+    public static final String KEY_AUTO_PAUSE_RESUME_SPEED_KMH = "auto_pause_resume_speed_kmh";
+    public static final float DEFAULT_AUTO_PAUSE_RESUME_SPEED_KMH = 5.0f;
 
     // Video Recording Preference Keys
     public static final String KEY_ENABLE_VIDEO        = "enable_video_recording";
@@ -61,6 +84,19 @@ public class SettingsActivity extends AppCompatActivity {
     private TextView captureIntervalHelp;
     private SwitchMaterial switchEnableImageCapture;
 
+    // Auto-Pause UI Elements
+    private SwitchMaterial switchAutoPauseEnabled;
+    private View headerAutoPauseAdvanced;
+    private View layoutAutoPauseAdvanced;
+    private TextView textAutoPauseAdvancedChevron;
+    private Slider sliderAutoPauseDwell;
+    private Slider sliderAutoPauseResumeSpeed;
+    private TextView textAutoPauseDwellValue;
+    private TextView textAutoPauseResumeSpeedValue;
+    private TextView labelAutoPauseDwell;
+    private TextView labelAutoPauseResumeSpeed;
+    private boolean autoPauseAdvancedExpanded = false;
+
     // New UI Elements
     private SwitchMaterial switchKeepScreenOn;
     private Spinner spinnerVehicleType;
@@ -68,6 +104,17 @@ public class SettingsActivity extends AppCompatActivity {
     private TextView textSpeedRange;
     private Slider sliderAlpha, sliderBeta;
     private TextView textAlphaValue, textBetaValue;
+    private Slider sliderIriInterval;
+    private TextView textIriIntervalValue;
+
+    // IRI Calibration UI Elements
+    private Slider sliderNoiseThreshold;
+    private Slider sliderCalibrationFactor;
+    private Slider sliderBaselineOffset;
+    private TextView textNoiseThresholdValue;
+    private TextView textCalibrationFactorValue;
+    private TextView textBaselineOffsetValue;
+    private Button resetIriDefaultsButton;
 
     // Video Recording UI Elements
     private SwitchMaterial switchEnableVideo;
@@ -120,6 +167,9 @@ public class SettingsActivity extends AppCompatActivity {
         // --- General Settings ---
         setupGeneralSettings();
 
+        // --- Auto-Pause Settings ---
+        setupAutoPauseSettings();
+
         // --- Video Recording Settings ---
         setupVideoSettings();
 
@@ -132,8 +182,14 @@ public class SettingsActivity extends AppCompatActivity {
         // --- Speed Range Setup ---
         setupSpeedRangeSlider();
 
+        // --- IRI Distance Interval Setup ---
+        setupIriIntervalSlider();
+
         // --- Sensitivity Setup ---
         setupSensitivitySliders();
+
+        // --- IRI Calibration Setup (LCMS Alignment) ---
+        setupIriCalibrationSliders();
     }
     
     private void setupGeneralSettings() {
@@ -143,6 +199,102 @@ public class SettingsActivity extends AppCompatActivity {
         switchKeepScreenOn.setOnCheckedChangeListener((buttonView, isChecked) -> {
             surveyPrefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, isChecked).apply();
         });
+    }
+
+    private void setupAutoPauseSettings() {
+        switchAutoPauseEnabled = findViewById(R.id.switchAutoPauseEnabled);
+        headerAutoPauseAdvanced = findViewById(R.id.headerAutoPauseAdvanced);
+        layoutAutoPauseAdvanced = findViewById(R.id.layoutAutoPauseAdvanced);
+        textAutoPauseAdvancedChevron = findViewById(R.id.textAutoPauseAdvancedChevron);
+        sliderAutoPauseDwell = findViewById(R.id.sliderAutoPauseDwell);
+        sliderAutoPauseResumeSpeed = findViewById(R.id.sliderAutoPauseResumeSpeed);
+        textAutoPauseDwellValue = findViewById(R.id.textAutoPauseDwellValue);
+        textAutoPauseResumeSpeedValue = findViewById(R.id.textAutoPauseResumeSpeedValue);
+        labelAutoPauseDwell = findViewById(R.id.labelAutoPauseDwell);
+        labelAutoPauseResumeSpeed = findViewById(R.id.labelAutoPauseResumeSpeed);
+
+        boolean autoPauseEnabled = surveyPrefs.getBoolean(KEY_AUTO_PAUSE_ENABLED, true);
+        int savedDwell = surveyPrefs.getInt(KEY_AUTO_PAUSE_DWELL_SECONDS, DEFAULT_AUTO_PAUSE_DWELL_SECONDS);
+        float savedResumeSpeed = surveyPrefs.getFloat(
+                KEY_AUTO_PAUSE_RESUME_SPEED_KMH, DEFAULT_AUTO_PAUSE_RESUME_SPEED_KMH);
+
+        switchAutoPauseEnabled.setChecked(autoPauseEnabled);
+        sliderAutoPauseDwell.setValue(savedDwell);
+        sliderAutoPauseResumeSpeed.setValue(savedResumeSpeed);
+        updateAutoPauseDwellLabel(savedDwell);
+        updateAutoPauseResumeSpeedLabel(savedResumeSpeed);
+        applyAutoPauseSubControlsEnabled(autoPauseEnabled);
+
+        switchAutoPauseEnabled.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            surveyPrefs.edit().putBoolean(KEY_AUTO_PAUSE_ENABLED, isChecked).apply();
+            applyAutoPauseSubControlsEnabled(isChecked);
+            if (!isChecked) {
+                setAutoPauseAdvancedExpanded(false);
+            }
+        });
+
+        headerAutoPauseAdvanced.setOnClickListener(v -> {
+            if (!switchAutoPauseEnabled.isChecked()) {
+                return;
+            }
+            setAutoPauseAdvancedExpanded(!autoPauseAdvancedExpanded);
+        });
+
+        sliderAutoPauseDwell.addOnChangeListener((slider, value, fromUser) -> {
+            int dwell = Math.round(value);
+            updateAutoPauseDwellLabel(dwell);
+            if (fromUser) {
+                surveyPrefs.edit().putInt(KEY_AUTO_PAUSE_DWELL_SECONDS, dwell).apply();
+            }
+        });
+
+        sliderAutoPauseResumeSpeed.addOnChangeListener((slider, value, fromUser) -> {
+            int speed = Math.round(value);
+            updateAutoPauseResumeSpeedLabel(speed);
+            if (fromUser) {
+                surveyPrefs.edit().putFloat(KEY_AUTO_PAUSE_RESUME_SPEED_KMH, speed).apply();
+            }
+        });
+    }
+
+    private void setAutoPauseAdvancedExpanded(boolean expanded) {
+        autoPauseAdvancedExpanded = expanded;
+        layoutAutoPauseAdvanced.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        textAutoPauseAdvancedChevron.setText(expanded ? "\u25B2" : "\u25BC");
+    }
+
+    private void updateAutoPauseDwellLabel(int seconds) {
+        textAutoPauseDwellValue.setText(String.format(Locale.US, "%d sec", seconds));
+    }
+
+    private void updateAutoPauseResumeSpeedLabel(float speedKmh) {
+        textAutoPauseResumeSpeedValue.setText(
+                String.format(Locale.US, "%.0f km/h", speedKmh));
+    }
+
+    /** Grey out advanced auto-pause controls when the master toggle is off. */
+    private void applyAutoPauseSubControlsEnabled(boolean enabled) {
+        float alpha = enabled ? 1.0f : 0.4f;
+        headerAutoPauseAdvanced.setEnabled(enabled);
+        headerAutoPauseAdvanced.setAlpha(alpha);
+        layoutAutoPauseAdvanced.setAlpha(alpha);
+        sliderAutoPauseDwell.setEnabled(enabled);
+        sliderAutoPauseResumeSpeed.setEnabled(enabled);
+        if (labelAutoPauseDwell != null) {
+            labelAutoPauseDwell.setAlpha(alpha);
+        }
+        if (labelAutoPauseResumeSpeed != null) {
+            labelAutoPauseResumeSpeed.setAlpha(alpha);
+        }
+        if (textAutoPauseDwellValue != null) {
+            textAutoPauseDwellValue.setAlpha(alpha);
+        }
+        if (textAutoPauseResumeSpeedValue != null) {
+            textAutoPauseResumeSpeedValue.setAlpha(alpha);
+        }
+        if (!enabled) {
+            setAutoPauseAdvancedExpanded(false);
+        }
     }
 
     /**
@@ -372,6 +524,43 @@ public class SettingsActivity extends AppCompatActivity {
         });
     }
 
+    private void setupIriIntervalSlider() {
+        sliderIriInterval = findViewById(R.id.sliderIriInterval);
+        textIriIntervalValue = findViewById(R.id.textIriIntervalValue);
+        if (sliderIriInterval == null || textIriIntervalValue == null) {
+            return;
+        }
+
+        float savedInterval = surveyPrefs.getFloat(KEY_IRI_INTERVAL_METERS, DEFAULT_IRI_INTERVAL_METERS);
+        savedInterval = snapToSliderStep(savedInterval, 5f, 20f, 5f);
+        sliderIriInterval.setValue(savedInterval);
+        updateIriIntervalText(savedInterval);
+
+        sliderIriInterval.addOnChangeListener((slider, value, fromUser) -> {
+            updateIriIntervalText(value);
+            if (fromUser) {
+                surveyPrefs.edit()
+                        .putFloat(KEY_IRI_INTERVAL_METERS, value)
+                        .apply();
+            }
+        });
+
+        sliderIriInterval.addOnSliderTouchListener(new Slider.OnSliderTouchListener() {
+            @Override
+            public void onStartTrackingTouch(Slider slider) {
+                // Not needed
+            }
+
+            @Override
+            public void onStopTrackingTouch(Slider slider) {
+                float value = slider.getValue();
+                Toast.makeText(SettingsActivity.this,
+                        String.format(Locale.US, "IRI interval set to %.0f meters", value),
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
     private void setupSensitivitySliders() {
         sliderAlpha = findViewById(R.id.sliderAlpha);
         sliderBeta = findViewById(R.id.sliderBeta);
@@ -401,9 +590,123 @@ public class SettingsActivity extends AppCompatActivity {
             if (fromUser) surveyPrefs.edit().putFloat(KEY_IRI_BETA, value).apply();
         });
     }
+
+    /**
+     * Wire the IRI calibration sliders for LCMS alignment.
+     * Controls: Noise Threshold, Calibration Factor, Baseline Offset, Reset button.
+     */
+    private void setupIriCalibrationSliders() {
+        sliderNoiseThreshold = findViewById(R.id.sliderNoiseThreshold);
+        sliderCalibrationFactor = findViewById(R.id.sliderCalibrationFactor);
+        sliderBaselineOffset = findViewById(R.id.sliderBaselineOffset);
+        textNoiseThresholdValue = findViewById(R.id.textNoiseThresholdValue);
+        textCalibrationFactorValue = findViewById(R.id.textCalibrationFactorValue);
+        textBaselineOffsetValue = findViewById(R.id.textBaselineOffsetValue);
+        resetIriDefaultsButton = findViewById(R.id.resetIriDefaultsButton);
+
+        if (sliderNoiseThreshold == null) {
+            return;
+        }
+
+        // Load saved values or defaults
+        float savedNoiseThreshold = surveyPrefs.getFloat(KEY_NOISE_THRESHOLD, DEFAULT_NOISE_THRESHOLD);
+        float savedCalibrationFactor = surveyPrefs.getFloat(KEY_IRI_CALIBRATION_FACTOR, DEFAULT_CALIBRATION_FACTOR);
+        float savedBaselineOffset = surveyPrefs.getFloat(KEY_IRI_BASELINE_OFFSET, DEFAULT_BASELINE_OFFSET);
+
+        // Snap to valid slider steps
+        savedNoiseThreshold = snapToSliderStep(savedNoiseThreshold, 0.02f, 0.30f, 0.01f);
+        savedCalibrationFactor = snapToSliderStep(savedCalibrationFactor, 0.50f, 1.50f, 0.05f);
+        savedBaselineOffset = snapToSliderStep(savedBaselineOffset, 0.0f, 1.0f, 0.05f);
+
+        // Initialize sliders
+        sliderNoiseThreshold.setValue(savedNoiseThreshold);
+        textNoiseThresholdValue.setText(String.format(Locale.US, "%.2f", savedNoiseThreshold));
+
+        sliderCalibrationFactor.setValue(savedCalibrationFactor);
+        textCalibrationFactorValue.setText(String.format(Locale.US, "%.2f", savedCalibrationFactor));
+
+        sliderBaselineOffset.setValue(savedBaselineOffset);
+        textBaselineOffsetValue.setText(String.format(Locale.US, "%.2f", savedBaselineOffset));
+
+        // Noise Threshold listener
+        sliderNoiseThreshold.addOnChangeListener((slider, value, fromUser) -> {
+            textNoiseThresholdValue.setText(String.format(Locale.US, "%.2f", value));
+            if (fromUser) {
+                surveyPrefs.edit().putFloat(KEY_NOISE_THRESHOLD, value).apply();
+            }
+        });
+
+        // Calibration Factor listener
+        sliderCalibrationFactor.addOnChangeListener((slider, value, fromUser) -> {
+            textCalibrationFactorValue.setText(String.format(Locale.US, "%.2f", value));
+            if (fromUser) {
+                surveyPrefs.edit().putFloat(KEY_IRI_CALIBRATION_FACTOR, value).apply();
+            }
+        });
+
+        // Baseline Offset listener
+        sliderBaselineOffset.addOnChangeListener((slider, value, fromUser) -> {
+            textBaselineOffsetValue.setText(String.format(Locale.US, "%.2f", value));
+            if (fromUser) {
+                surveyPrefs.edit().putFloat(KEY_IRI_BASELINE_OFFSET, value).apply();
+            }
+        });
+
+        // Reset button
+        resetIriDefaultsButton.setOnClickListener(v -> resetIriToDefaults());
+    }
+
+    /**
+     * Reset all IRI calibration parameters to calibrated defaults (LCMS-aligned values).
+     * Sets: α=0.80, β=0.30, noise=0.10, factor=0.80, offset=0.0
+     */
+    private void resetIriToDefaults() {
+        SharedPreferences.Editor editor = surveyPrefs.edit();
+        
+        // Reset all IRI calibration values to defaults
+        editor.putFloat(KEY_IRI_ALPHA, DEFAULT_IRI_ALPHA);
+        editor.putFloat(KEY_IRI_BETA, DEFAULT_IRI_BETA);
+        editor.putFloat(KEY_NOISE_THRESHOLD, DEFAULT_NOISE_THRESHOLD);
+        editor.putFloat(KEY_IRI_CALIBRATION_FACTOR, DEFAULT_CALIBRATION_FACTOR);
+        editor.putFloat(KEY_IRI_BASELINE_OFFSET, DEFAULT_BASELINE_OFFSET);
+        editor.putFloat(KEY_GRAVITY_FILTER_ALPHA, DEFAULT_GRAVITY_FILTER_ALPHA);
+        editor.apply();
+
+        // Update Alpha/Beta sliders (in sensitivity section)
+        if (sliderAlpha != null) {
+            sliderAlpha.setValue(DEFAULT_IRI_ALPHA);
+            textAlphaValue.setText(String.format(Locale.US, "%.2f", DEFAULT_IRI_ALPHA));
+        }
+        if (sliderBeta != null) {
+            sliderBeta.setValue(DEFAULT_IRI_BETA);
+            textBetaValue.setText(String.format(Locale.US, "%.2f", DEFAULT_IRI_BETA));
+        }
+
+        // Update calibration sliders
+        if (sliderNoiseThreshold != null) {
+            sliderNoiseThreshold.setValue(DEFAULT_NOISE_THRESHOLD);
+            textNoiseThresholdValue.setText(String.format(Locale.US, "%.2f", DEFAULT_NOISE_THRESHOLD));
+        }
+        if (sliderCalibrationFactor != null) {
+            sliderCalibrationFactor.setValue(DEFAULT_CALIBRATION_FACTOR);
+            textCalibrationFactorValue.setText(String.format(Locale.US, "%.2f", DEFAULT_CALIBRATION_FACTOR));
+        }
+        if (sliderBaselineOffset != null) {
+            sliderBaselineOffset.setValue(DEFAULT_BASELINE_OFFSET);
+            textBaselineOffsetValue.setText(String.format(Locale.US, "%.2f", DEFAULT_BASELINE_OFFSET));
+        }
+
+        Toast.makeText(this, R.string.iri_defaults_reset_toast, Toast.LENGTH_SHORT).show();
+    }
     
     private void updateIntervalText(float value) {
         textIntervalValue.setText(String.format(Locale.US, "%.0f m", value));
+    }
+
+    private void updateIriIntervalText(float value) {
+        if (textIriIntervalValue != null) {
+            textIriIntervalValue.setText(String.format(Locale.US, "%.0f m", value));
+        }
     }
     
     private void updateSpeedText(float min, float max) {

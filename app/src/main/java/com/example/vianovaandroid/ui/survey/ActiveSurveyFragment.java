@@ -50,6 +50,7 @@ import com.example.vianovaandroid.detection.DetectionOverlayDrawer;
 import com.example.vianovaandroid.detection.DetectionOverlayView;
 import com.example.vianovaandroid.survey.SurveyForegroundService;
 import com.example.vianovaandroid.survey.SurveyManager;
+import com.example.vianovaandroid.survey.SurveyStorageTips;
 import com.google.android.material.button.MaterialButton;
 
 import android.graphics.Bitmap;
@@ -63,6 +64,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * ActiveSurveyFragment - The HUD overlay during active survey recording.
@@ -119,6 +121,9 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     private int imagesCaptured = 0;
     private int captureErrorCount = 0;
     private boolean lowStorageWarningShown = false;
+    
+    // Mutex to prevent overlapping image captures (OOM prevention for long surveys)
+    private final AtomicBoolean captureInProgress = new AtomicBoolean(false);
 
     // Battery receiver
     private BroadcastReceiver batteryReceiver;
@@ -321,43 +326,41 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     // ==================== Pre-flight storage check ====================
 
     private void preflightVideoStorage(Runnable proceed) {
-        if (!videoEnabled) {
-            proceed.run();
-            return;
-        }
         ioExec.execute(() -> {
-            long free;
-            try {
-                File ext = requireContext().getExternalFilesDir(null);
-                free = ext != null
-                        ? new StatFs(ext.getPath()).getAvailableBytes()
-                        : Long.MAX_VALUE;
-            } catch (Exception e) {
-                Log.w(TAG, "Preflight StatFs failed", e);
-                free = Long.MAX_VALUE; // be permissive on error
-            }
-            final long freeBytes = free;
+            final long freeBytes = SurveyStorageTips.getAvailableBytes(requireContext());
+
             postOnUi(() -> {
-                if (freeBytes >= MIN_VIDEO_STORAGE_BYTES) {
-                    proceed.run();
+                SurveyStorageTips.StorageEstimate estimate =
+                        SurveyStorageTips.estimateStorageNeeds(requireContext());
+                long freeMb = freeBytes / (1024 * 1024);
+                long estimateMb = estimate.totalBytes / (1024 * 1024);
+
+                Log.d(TAG, String.format(Locale.US,
+                        "Storage check: free=%dMB, estimated=%dMB (video=%s, images=%s)",
+                        freeMb, estimateMb,
+                        videoEnabled ? "on" : "off",
+                        imageCaptureEnabled ? "on" : "off"));
+
+                if (videoEnabled && freeBytes < MIN_VIDEO_STORAGE_BYTES) {
+                    new AlertDialog.Builder(requireContext())
+                            .setTitle("Not Enough Storage for Video")
+                            .setMessage(String.format(Locale.US,
+                                    "Only %d MB free. Video typically needs ~1 GB for a 30-minute survey." +
+                                    "\n\nContinue without video, or cancel the survey and free up space?",
+                                    freeMb))
+                            .setPositiveButton("Continue Without Video", (d, w) -> {
+                                videoEnabled = false;
+                                proceed.run();
+                            })
+                            .setNegativeButton("Cancel Survey", (d, w) -> {
+                                if (listener != null) listener.onSurveyCancelled();
+                            })
+                            .setCancelable(false)
+                            .show();
                     return;
                 }
-                long freeMb = freeBytes / (1024 * 1024);
-                new AlertDialog.Builder(requireContext())
-                        .setTitle("Not Enough Storage for Video")
-                        .setMessage(String.format(Locale.US,
-                                "Only %d MB free. Video typically needs ~1 GB for a 30-minute survey." +
-                                "\n\nContinue without video, or cancel the survey and free up space?",
-                                freeMb))
-                        .setPositiveButton("Continue Without Video", (d, w) -> {
-                            videoEnabled = false;
-                            proceed.run();
-                        })
-                        .setNegativeButton("Cancel Survey", (d, w) -> {
-                            if (listener != null) listener.onSurveyCancelled();
-                        })
-                        .setCancelable(false)
-                        .show();
+
+                proceed.run();
             });
         });
     }
@@ -428,43 +431,54 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     // ==================== Pause / Resume ====================
 
     /**
-     * Toggles the survey + video pause state atomically so they stay in lockstep.
-     * Pause: SurveyManager freezes sensor/GPS bookkeeping AND service.pauseRecording()
-     *        freezes mp4 frame writing.
-     * Resume: SurveyManager resumes bookkeeping AND service.resumeRecording() continues
-     *         writing to the SAME mp4 file (no concatenation needed).
+     * Toggles manual pause/resume. HUD and video sync happen in {@link #onPauseStateChanged}.
      */
     private void togglePause() {
         if (surveyManager.isPaused()) {
-            // Resume - survey AND video together
             surveyManager.resumeSurvey();
-            if (boundService != null) boundService.resumeRecording();
+            Toast.makeText(requireContext(), "Survey Resumed", Toast.LENGTH_SHORT).show();
+        } else {
+            surveyManager.pauseSurvey();
+            Toast.makeText(requireContext(), "Survey Paused", Toast.LENGTH_SHORT).show();
+        }
+    }
 
+    private void updatePauseUi(boolean isPaused, boolean isAutoPaused) {
+        if (isPaused) {
+            buttonPause.setText("RESUME");
+            buttonPause.setIconResource(R.drawable.ic_play_arrow);
+            if (isAutoPaused) {
+                textRecordingMode.setText(R.string.auto_pause_hud_label);
+                textRecordingMode.setBackgroundResource(R.drawable.bg_auto_pause_pill);
+                textRecordingMode.setAlpha(1f);
+                textRecordingMode.setPadding(
+                        dpToPx(12), dpToPx(4), dpToPx(12), dpToPx(4));
+            } else {
+                textRecordingMode.setText("SURVEY PAUSED");
+                textRecordingMode.setBackground(null);
+                textRecordingMode.setAlpha(0.5f);
+                textRecordingMode.setPadding(0, 0, 0, 0);
+            }
+            if (pulseAnimator != null) {
+                pulseAnimator.cancel();
+            }
+            recordingDot.setAlpha(0.5f);
+        } else {
             buttonPause.setText("PAUSE");
             buttonPause.setIconResource(R.drawable.ic_pause);
             textRecordingMode.setText("Recording " + surveyMode.toUpperCase(Locale.US));
-
+            textRecordingMode.setBackground(null);
+            textRecordingMode.setAlpha(0.5f);
+            textRecordingMode.setPadding(0, 0, 0, 0);
             if (pulseAnimator != null && !pulseAnimator.isRunning()) {
                 pulseAnimator.start();
             }
             recordingDot.setAlpha(1f);
-
-            Toast.makeText(requireContext(), "Survey Resumed", Toast.LENGTH_SHORT).show();
-        } else {
-            // Pause - survey AND video together
-            surveyManager.pauseSurvey();
-            if (boundService != null) boundService.pauseRecording();
-
-            buttonPause.setText("RESUME");
-            buttonPause.setIconResource(R.drawable.ic_play_arrow);
-            textRecordingMode.setText("SURVEY PAUSED");
-
-            if (pulseAnimator != null) pulseAnimator.cancel();
-            recordingDot.setAlpha(0.5f);
-
-            Toast.makeText(requireContext(), "Survey Paused", Toast.LENGTH_SHORT).show();
         }
-        updateVideoBadge();
+    }
+
+    private int dpToPx(int dp) {
+        return Math.round(dp * getResources().getDisplayMetrics().density);
     }
 
     // ==================== Stop coordination ====================
@@ -573,9 +587,16 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
      * decode/encode overhead.
      */
     private void captureAndSaveImage(Location location, String surveyId) {
+        // Mutex to prevent overlapping captures which can cause OOM on long surveys
+        if (!captureInProgress.compareAndSet(false, true)) {
+            Log.d(TAG, "Capture already in progress, skipping trigger");
+            return;
+        }
+        
         ImageCapture imageCapture = boundService != null ? boundService.getImageCapture() : null;
         if (imageCapture == null) {
             Log.e(TAG, "ImageCapture not available (service not bound yet)");
+            captureInProgress.set(false);
             return;
         }
 
@@ -583,6 +604,7 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
                 "surveys/" + surveyId + "/images");
         if (!imagesDir.exists() && !imagesDir.mkdirs()) {
             Log.e(TAG, "Failed to create images dir");
+            captureInProgress.set(false);
             return;
         }
 
@@ -628,6 +650,7 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
                     image.close();
                 }
                 if (base == null) {
+                    captureInProgress.set(false);
                     postOnUi(() -> Log.w(TAG, "Bitmap conversion failed for " + filename));
                     return;
                 }
@@ -698,9 +721,11 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
                 final Location capturedLoc = location; // Capture for callback
                 postOnUi(() -> onImageCaptureSucceeded(filename, detections, capturedLoc));
             } else {
+                captureInProgress.set(false);
                 postOnUi(() -> Log.e(TAG, "Failed to write annotated JPEG: " + filename));
             }
         } catch (Throwable t) {
+            captureInProgress.set(false);
             Log.e(TAG, "Error annotating capture " + filename, t);
             if (!captured.isRecycled()) captured.recycle();
         }
@@ -708,6 +733,9 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
 
     private void onImageCaptureSucceeded(String filename, List<Detection> detsAtCapture, 
                                          @Nullable Location capturedLocation) {
+        // Release capture mutex so next capture can proceed
+        captureInProgress.set(false);
+        
         imagesCaptured++;
         // Use the new confirmation method which updates lastCaptureLocation only on success
         if (capturedLocation != null) {
@@ -731,6 +759,9 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
 
     private void onImageCaptureFailed(ImageCaptureException exception, Location location,
                                        String surveyId) {
+        // Release capture mutex so next capture can proceed (or retry can acquire it)
+        captureInProgress.set(false);
+        
         captureErrorCount++;
         Log.e(TAG, "Image capture failed: " + exception.getMessage(), exception);
         if (isTransientError(exception) && captureErrorCount < MAX_RETRY_COUNT) {
@@ -909,6 +940,28 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     // ==================== SurveyDataListener ====================
 
     @Override
+    public void onPauseStateChanged(boolean isPaused, boolean isAutoPaused) {
+        if (getActivity() == null) {
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            updatePauseUi(isPaused, isAutoPaused);
+            if (isPaused) {
+                if (boundService != null && boundService.isRecording()) {
+                    boundService.pauseRecording();
+                }
+                if (isAutoPaused) {
+                    Toast.makeText(requireContext(),
+                            R.string.auto_pause_toast, Toast.LENGTH_SHORT).show();
+                }
+            } else if (boundService != null) {
+                boundService.resumeRecording();
+            }
+            updateVideoBadge();
+        });
+    }
+
+    @Override
     public void onSpeedUpdate(float speedKmh) {
         if (getActivity() == null) return;
         getActivity().runOnUiThread(() ->
@@ -1036,11 +1089,7 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         }
 
         if (surveyManager.isPaused()) {
-            buttonPause.setText("RESUME");
-            buttonPause.setIconResource(R.drawable.ic_play_arrow);
-            textRecordingMode.setText("SURVEY PAUSED");
-            if (pulseAnimator != null) pulseAnimator.cancel();
-            recordingDot.setAlpha(0.5f);
+            updatePauseUi(true, surveyManager.isAutoPaused());
         } else {
             surveyManager.registerSensors();
             surveyManager.startLocationUpdates();

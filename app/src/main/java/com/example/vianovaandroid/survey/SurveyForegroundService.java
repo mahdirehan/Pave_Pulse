@@ -339,6 +339,16 @@ public class SurveyForegroundService extends LifecycleService {
     @Override
     public void onDestroy() {
         Log.d(TAG, "Service onDestroy");
+        if (!stopRequested) {
+            try {
+                SurveyManager manager = SurveyManager.getInstance(getApplicationContext());
+                if (manager.isRecording()) {
+                    manager.markInterrupted();
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Interrupted checkpoint failed", e);
+            }
+        }
         stopRecording();
 
         // Signal that detector is closing - this stops new inferences from starting

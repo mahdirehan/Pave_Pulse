@@ -25,4 +25,7 @@ public interface SurveyDao {
 
     @Query("DELETE FROM surveys")
     void deleteAllSurveys();
+
+    @Query("DELETE FROM surveys WHERE id = :id")
+    void deleteById(String id);
 } 

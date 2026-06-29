@@ -2,12 +2,14 @@
 
 Paveagent is a native Android application designed for road condition surveying. It leverages the device's GPS, accelerometer, and camera to collect data on International Roughness Index (IRI), speed, and location.
 
-**Version:** 1.3.0
+**Version:** 1.3.1
 **Architecture:** Java + XML (Fragment-based)
 
 ## Features
 
-- **Real-time eIRI Calculation**: Uses the official algorithm (`eIRI = 0.8 * peak + 0.5 * rms`) with 1-second windowing to estimate road roughness.
+- **Real-time eIRI Calculation**: LCMS-aligned calibrated pipeline with gravity-vector projection, configurable noise gate, and distance-based windowing (5/10/15/20 m) to estimate road roughness along the road.
+- **IRI Distance Interval**: Configurable eIRI sampling spacing in Settings (5, 10, 15, or 20 meters), independent of image capture interval.
+- **IRI Calibration Settings**: Fine-tune noise threshold, calibration factor, and baseline offset in Settings to align with LCMS ground-truth measurements.
 - **GPS Tracking**: Records high-accuracy GPS tracks during surveys.
 - **Video Recording**: Continuous video recording via foreground service architecture:
   - Survives app backgrounding and screen-off
@@ -22,19 +24,42 @@ Paveagent is a native Android application designed for road condition surveying.
 
 ## IRI Calculation Algorithm
 
-The app implements the eIRI (estimated International Roughness Index) calculation matching the backend Python logic:
+The app implements eIRI (estimated International Roughness Index) with an LCMS-aligned calibration pipeline in `SurveyManager.java`:
+
+### Signal Processing Pipeline
+
+1. Raw accelerometer `[x, y, z]` at ~50 Hz (`SENSOR_DELAY_GAME`)
+2. Calibration offset applied (from sensor calibration prefs)
+3. Low-pass gravity filter (configurable α, default 0.90)
+4. Linear acceleration = calibrated − gravity
+5. **Vertical acceleration** = dot product of linear accel onto gravity unit vector (orientation-independent, signed values)
+6. Noise gate: zero samples where `|verticalAccel| < noiseThreshold` (default 0.10 m/s²)
+7. Distance window (5/10/15/20 m, user setting in Settings → IRI Sampling): accumulate travel via speed × Δt on the accelerometer timeline; compute peak and RMS when the interval is reached (sample count varies with speed)
+8. Speed gate: discard window if speed outside 20–100 km/h (configurable)
+
+### eIRI Formula
 
 ```
-eIRI = α * peak + β * rms
-
-Where:
-  - α = 0.8 (peak weight)
-  - β = 0.5 (RMS weight)
-  - peak = maximum absolute vertical acceleration in 1-second window
-  - rms = root mean square of vertical acceleration in 1-second window
+rawIRI = (α × peak + β × rms) × vehicleMultiplier
+eIRI   = max(0, rawIRI × calibrationFactor − baselineOffset)
 ```
 
-This calculation is performed in real-time using the device's accelerometer at approximately 50Hz sampling rate.
+### Default Parameters (LCMS-Calibrated)
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| α (peak weight) | 0.80 | Peak sensitivity for rough-road bumps |
+| β (RMS weight) | 0.30 | RMS contribution (reduced to cut noise floor) |
+| Noise threshold | 0.10 m/s² | Dead-band for MEMS sensor noise |
+| Calibration factor | 0.80 | Overall output scaling vs LCMS |
+| Baseline offset | 0.0 | Residual bias subtraction on smooth roads |
+| Gravity filter α | 0.90 | Gravity separation in low-pass filter |
+
+Vehicle multipliers: Sedan = 1.0, SUV = 1.2, Van = 1.1, Truck = 0.8, Motorcycle = 1.5.
+
+All parameters are adjustable in **Settings → IRI Calibration** and take effect on the next survey start. The IRI distance interval is set in **Settings → IRI Sampling**.
+
+Exported `iriReadings` in `metadata.json` contain one eIRI value per distance window (`iriWindowMode: "distance"`, `iriIntervalMeters`, `windowDistanceMeters`, `speedKmh`, plus GPS coordinates and cumulative `distanceKm` per entry). LCMS calibration was originally tuned for 1-second windows; re-validation against ground-truth profiles is recommended after changing the distance interval.
 
 ## Project Structure
 
@@ -94,6 +119,50 @@ The app requires the following permissions:
 ---
 
 ## Changelog
+
+### 2026-06-18 12:45 (v1.3.1) - IRI Calibration & LCMS Alignment
+
+#### Overview
+Recalibrated the eIRI calculation pipeline to align with LCMS (Laser Crack Measurement System) ground-truth values. Targets ≥65% of readings within ±30% of LCMS across all road roughness categories while preserving peak detection timing.
+
+#### Algorithm Changes
+- **Gravity-vector projection**: Replaced `sqrt(x² + y²)` magnitude with signed dot-product onto gravity unit vector — orientation-independent true vertical acceleration, eliminating the always-positive noise floor on smooth roads.
+- **Configurable noise gate**: Dead-band threshold raised from 0.02 to 0.10 m/s² (default) to filter MEMS sensor noise floor (0.05–0.15 m/s²).
+- **Recalibrated eIRI formula**: Added post-calculation `calibrationFactor` (default 0.80) and `baselineOffset` (default 0.0); reduced β default from 0.50 to 0.30.
+- **Configurable gravity filter**: Gravity low-pass α now configurable (default 0.90, was hardcoded 0.85).
+
+#### New Settings (IRI Calibration Section)
+- **Noise Threshold** slider (0.02–0.30 m/s², default 0.10)
+- **Calibration Factor** slider (0.50–1.50, default 0.80)
+- **Baseline Offset** slider (0.0–1.0, default 0.0)
+- **Reset to Calibrated Defaults** button (sets α=0.80, β=0.30, noise=0.10, factor=0.80, offset=0.0)
+
+#### Validation Targets (vs LCMS Field Data)
+| Metric | Before | Target |
+|--------|--------|--------|
+| Within ±30% | 50.0% | ≥ 65% |
+| Smooth road avg excess | +0.494 | < +0.10 |
+| Rough road avg deficit | −0.552 | < −0.20 |
+| Very rough ratio | 0.38× | > 0.75× |
+
+#### Constraints Preserved
+- Peak timing/position alignment (no output smoothing)
+- 1-second window duration unchanged
+- `IRISegment` and `SurveyResult` interfaces unchanged
+- Real-time performance (~50 Hz, no FFT)
+- Speed gate logic unchanged
+
+#### Files Modified
+- `SurveyManager.java` — Gravity projection, noise gate, calibrated formula, new preference loading
+- `SettingsActivity.java` — IRI calibration keys, sliders, reset-to-defaults logic
+- `activity_settings.xml` — New IRI Calibration card with three sliders and reset button
+- `strings.xml` — Labels and help text for calibration controls
+
+#### Planned (PR 2 — after field validation)
+- Virtual sensor fusion (`TYPE_LINEAR_ACCELERATION` / `TYPE_GRAVITY`) with device fallback
+- Optional speed-dependent compensation
+
+---
 
 ### 2026-05-27 04:10 (v1.3.0) - Video Recording Feature
 

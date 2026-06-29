@@ -1,5 +1,6 @@
 package com.example.vianovaandroid.data;
 
+import androidx.annotation.Nullable;
 import java.util.Date;
 import java.util.List;
 import java.util.ArrayList;
@@ -10,6 +11,9 @@ import java.util.Locale;
 import java.util.TimeZone;
 
 public class SurveyData {
+    public static final String UPLOAD_STATUS_PENDING = "pending";
+    public static final String UPLOAD_STATUS_UPLOADED = "uploaded";
+
     private String surveyId;
     private String surveyName;
     private Date startTime;
@@ -28,6 +32,10 @@ public class SurveyData {
     private String kmlFilePath;
     private List<Float> verticalAccelerations = new ArrayList<>();
     private List<Float> horizontalAccelerations = new ArrayList<>();
+    @Nullable private String recoveryStatus;
+    private String uploadStatus = UPLOAD_STATUS_PENDING;
+    @Nullable private String uploadedAt;
+    @Nullable private Integer supabaseSurveyId;
 
     // Default constructor
     public SurveyData() {}
@@ -51,6 +59,14 @@ public class SurveyData {
     public String getKmlFilePath() { return kmlFilePath; }
     public List<Float> getVerticalAccelerations() { return verticalAccelerations; }
     public List<Float> getHorizontalAccelerations() { return horizontalAccelerations; }
+    @Nullable public String getRecoveryStatus() { return recoveryStatus; }
+    public String getUploadStatus() { return uploadStatus; }
+    @Nullable public String getUploadedAt() { return uploadedAt; }
+    @Nullable public Integer getSupabaseSurveyId() { return supabaseSurveyId; }
+
+    public boolean isUploaded() {
+        return UPLOAD_STATUS_UPLOADED.equals(uploadStatus);
+    }
 
     // Setters
     public void setSurveyId(String surveyId) { this.surveyId = surveyId; }
@@ -73,6 +89,14 @@ public class SurveyData {
     public void setKmlFilePath(String kmlFilePath) { this.kmlFilePath = kmlFilePath; }
     public void setVerticalAccelerations(List<Float> values) { this.verticalAccelerations = values; }
     public void setHorizontalAccelerations(List<Float> values) { this.horizontalAccelerations = values; }
+    public void setRecoveryStatus(@Nullable String recoveryStatus) { this.recoveryStatus = recoveryStatus; }
+    public void setUploadStatus(String uploadStatus) {
+        this.uploadStatus = uploadStatus != null ? uploadStatus : UPLOAD_STATUS_PENDING;
+    }
+    public void setUploadedAt(@Nullable String uploadedAt) { this.uploadedAt = uploadedAt; }
+    public void setSupabaseSurveyId(@Nullable Integer supabaseSurveyId) {
+        this.supabaseSurveyId = supabaseSurveyId;
+    }
 
     // Methods for Supabase upload compatibility
     public String getUserId() { return surveyId; }
