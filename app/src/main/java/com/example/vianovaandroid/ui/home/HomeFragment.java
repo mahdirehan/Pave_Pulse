@@ -1,12 +1,12 @@
 package com.example.vianovaandroid.ui.home;
 
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.os.Bundle;
-import android.text.InputType;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.EditText;
+import android.widget.PopupMenu;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
@@ -14,11 +14,16 @@ import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
 
 import com.example.vianovaandroid.R;
-import com.example.vianovaandroid.data.Survey;
-import com.example.vianovaandroid.data.SurveyDatabase;
+import com.example.vianovaandroid.SettingsActivity;
+import com.example.vianovaandroid.survey.RecentSurveyNamesStore;
+import com.example.vianovaandroid.survey.SurveyCatalog;
+import com.example.vianovaandroid.survey.SurveyStorageTips;
+import com.google.android.material.appbar.MaterialToolbar;
 import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.textfield.TextInputEditText;
+import com.google.android.material.textfield.TextInputLayout;
 
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -38,6 +43,7 @@ public class HomeFragment extends Fragment {
     private MaterialCardView cardTotalSurveys;
     private MaterialCardView cardUploaded;
     private BottomNavigationView bottomNavigation;
+    private MaterialToolbar toolbar;
 
     // Database
     private ExecutorService databaseExecutor;
@@ -93,9 +99,12 @@ public class HomeFragment extends Fragment {
         cardTotalSurveys = view.findViewById(R.id.cardTotalSurveys);
         cardUploaded = view.findViewById(R.id.cardUploaded);
         bottomNavigation = view.findViewById(R.id.bottomNavigation);
+        toolbar = view.findViewById(R.id.toolbar);
     }
 
     private void setupClickListeners() {
+        toolbar.setNavigationOnClickListener(this::showHomeMenu);
+
         // Start Survey Button
         buttonStartSurvey.setOnClickListener(v -> showNewSurveyDialog());
 
@@ -126,34 +135,121 @@ public class HomeFragment extends Fragment {
      * Show dialog to enter survey name before starting
      */
     private void showNewSurveyDialog() {
-        AlertDialog.Builder builder = new AlertDialog.Builder(requireContext());
-        builder.setTitle("New Survey");
+        if (getContext() == null) {
+            return;
+        }
 
-        // Create input field
-        final EditText input = new EditText(requireContext());
-        input.setInputType(InputType.TYPE_CLASS_TEXT);
-        input.setHint("Enter survey name");
-        
-        // Add padding
-        int padding = (int) (16 * getResources().getDisplayMetrics().density);
-        input.setPadding(padding, padding, padding, padding);
-        
-        builder.setView(input);
+        databaseExecutor.execute(() -> {
+            RecentSurveyNamesStore.seedFromSurveyCatalogIfEmpty(requireContext());
+            List<String> recentNames = RecentSurveyNamesStore.getRecentNames(requireContext());
 
-        builder.setPositiveButton("Start", (dialog, which) -> {
-            String surveyName = input.getText().toString().trim();
+            if (getActivity() == null) {
+                return;
+            }
+
+            getActivity().runOnUiThread(() -> presentNewSurveyDialog(recentNames));
+        });
+    }
+
+    private void presentNewSurveyDialog(@NonNull List<String> recentNames) {
+        if (!isAdded()) {
+            return;
+        }
+
+        View dialogView = LayoutInflater.from(requireContext())
+                .inflate(R.layout.dialog_new_survey, null, false);
+        TextInputLayout surveyNameLayout = dialogView.findViewById(R.id.surveyNameLayout);
+        TextInputEditText surveyNameInput = dialogView.findViewById(R.id.surveyNameInput);
+
+        if (recentNames.isEmpty()) {
+            surveyNameLayout.setEndIconVisible(false);
+        } else {
+            surveyNameLayout.setEndIconOnClickListener(v ->
+                    showRecentSurveyNamesMenu(v, surveyNameInput, recentNames));
+        }
+
+        AlertDialog dialog = new AlertDialog.Builder(requireContext())
+                .setTitle(R.string.new_survey)
+                .setView(dialogView)
+                .setPositiveButton(R.string.start_survey, null)
+                .setNegativeButton(android.R.string.cancel, (d, which) -> d.cancel())
+                .create();
+
+        dialog.show();
+
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String surveyName = surveyNameInput.getText() == null
+                    ? ""
+                    : surveyNameInput.getText().toString().trim();
             if (surveyName.isEmpty()) {
                 surveyName = "Survey " + System.currentTimeMillis();
             }
+
+            RecentSurveyNamesStore.addRecentName(requireContext(), surveyName);
+
             if (navigationListener != null) {
                 navigationListener.onStartSurveyClicked(surveyName);
             }
+            dialog.dismiss();
         });
+    }
 
-        builder.setNegativeButton("Cancel", (dialog, which) -> dialog.cancel());
+    private void showRecentSurveyNamesMenu(@NonNull View anchor,
+                                           @NonNull TextInputEditText input,
+                                           @NonNull List<String> recentNames) {
+        PopupMenu menu = new PopupMenu(requireContext(), anchor);
+        for (int i = 0; i < recentNames.size(); i++) {
+            menu.getMenu().add(0, i, i, recentNames.get(i));
+        }
+        menu.setOnMenuItemClickListener(item -> {
+            String selectedName = recentNames.get(item.getItemId());
+            input.setText(selectedName);
+            input.setSelection(selectedName.length());
+            return true;
+        });
+        menu.show();
+    }
 
-        AlertDialog dialog = builder.create();
-        dialog.show();
+    private void showHomeMenu(@NonNull View anchor) {
+        PopupMenu menu = new PopupMenu(requireContext(), anchor);
+        menu.inflate(R.menu.home_overflow_menu);
+        menu.setOnMenuItemClickListener(item -> {
+            int id = item.getItemId();
+            if (id == R.id.action_help) {
+                showStorageTipsHelp();
+                return true;
+            }
+            if (id == R.id.action_settings) {
+                startActivity(new Intent(requireContext(), SettingsActivity.class));
+                return true;
+            }
+            return false;
+        });
+        menu.show();
+    }
+
+    private void showStorageTipsHelp() {
+        if (!isAdded()) {
+            return;
+        }
+
+        databaseExecutor.execute(() -> {
+            long freeBytes = SurveyStorageTips.getAvailableBytes(requireContext());
+            SurveyStorageTips.StorageEstimate estimate =
+                    SurveyStorageTips.estimateStorageNeeds(requireContext());
+            CharSequence message = SurveyStorageTips.buildTipsMessage(
+                    requireContext(), freeBytes, estimate);
+
+            if (getActivity() == null) {
+                return;
+            }
+
+            getActivity().runOnUiThread(() -> {
+                if (isAdded()) {
+                    SurveyStorageTips.showTipsDialog(requireContext(), message);
+                }
+            });
+        });
     }
 
     /**
@@ -164,34 +260,16 @@ public class HomeFragment extends Fragment {
 
         databaseExecutor.execute(() -> {
             try {
-                SurveyDatabase db = SurveyDatabase.getInstance(requireContext());
-                List<Survey> surveys = db.surveyDao().getAllSurveys();
-                
-                int totalCount = surveys != null ? surveys.size() : 0;
-                int uploadedCount = 0;
-                
-                // Count uploaded surveys (assuming isCompleted means uploaded)
-                if (surveys != null) {
-                    for (Survey survey : surveys) {
-                        if (survey.isCompleted) {
-                            uploadedCount++;
-                        }
-                    }
-                }
+                SurveyCatalog.Stats stats = SurveyCatalog.getStats(requireContext());
 
-                final int total = totalCount;
-                final int uploaded = uploadedCount;
-
-                // Update UI on main thread
                 if (getActivity() != null) {
                     getActivity().runOnUiThread(() -> {
-                        textTotalSurveys.setText(String.valueOf(total));
-                        textUploaded.setText(String.valueOf(uploaded));
+                        textTotalSurveys.setText(String.valueOf(stats.total));
+                        textUploaded.setText(String.valueOf(stats.uploaded));
                     });
                 }
             } catch (Exception e) {
                 e.printStackTrace();
-                // Set default values on error
                 if (getActivity() != null) {
                     getActivity().runOnUiThread(() -> {
                         textTotalSurveys.setText("0");

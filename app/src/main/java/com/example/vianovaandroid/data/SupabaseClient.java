@@ -1,6 +1,8 @@
 package com.example.vianovaandroid.data;
 
-import android.os.Handler;
+import com.example.vianovaandroid.survey.SurveyJsonlMerger;
+
+import android.content.Context;
 import android.os.Looper;
 import android.util.Log;
 import androidx.annotation.NonNull;
@@ -37,8 +39,8 @@ import java.util.Arrays;
 import java.text.ParseException;
 
 // Android imports
-import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Handler;
 
 public class SupabaseClient {
     private static final String TAG = "SupabaseClient";
@@ -74,6 +76,25 @@ public class SupabaseClient {
             instance = new SupabaseClient(context);
         }
         return instance;
+    }
+
+    @NonNull
+    private JSONObject loadExpandedMetadata(@NonNull String surveyId) {
+        try {
+            File surveyDir = new File(context.getExternalFilesDir(null), "surveys/" + surveyId);
+            File metadataFile = new File(surveyDir, "metadata.json");
+            if (!metadataFile.exists()) {
+                Log.w(TAG, "metadata.json not found for survey: " + surveyId);
+                return new JSONObject();
+            }
+            JSONObject metadata = SurveyJsonlMerger.readMetadataFile(metadataFile);
+            JSONObject expanded = SurveyJsonlMerger.expandMetadataForUpload(surveyDir, metadata);
+            Log.d(TAG, "Attached expanded metadata for upload: " + surveyId);
+            return expanded;
+        } catch (Exception e) {
+            Log.e(TAG, "Error reading metadata.json", e);
+            return new JSONObject();
+        }
     }
 
     // ... rest of your existing methods ...
@@ -197,25 +218,7 @@ public class SupabaseClient {
             // Push the entire metadata.json file "as it is" to json_metadata
             // ---------------------------------------------------------
             try {
-                File surveyDir = new File(context.getExternalFilesDir(null), "surveys/" + surveyData.getSurveyId());
-                File metadataFile = new File(surveyDir, "metadata.json");
-
-                if (metadataFile.exists()) {
-                    // Read file to string
-                    java.io.FileInputStream fis = new java.io.FileInputStream(metadataFile);
-                    byte[] buffer = new byte[fis.available()];
-                    fis.read(buffer);
-                    fis.close();
-                    String jsonString = new String(buffer, "UTF-8");
-                    
-                    // Parse as JSONObject and add to payload
-                    JSONObject fullMetadata = new JSONObject(jsonString);
-                    jsonData.put("json_metadata", fullMetadata);
-                    Log.d(TAG, "Attached metadata.json to json_metadata field");
-                } else {
-                    Log.w(TAG, "metadata.json not found for survey: " + surveyData.getSurveyId());
-                    jsonData.put("json_metadata", new JSONObject()); 
-                }
+                jsonData.put("json_metadata", loadExpandedMetadata(surveyData.getSurveyId()));
             } catch (Exception e) {
                 Log.e(TAG, "Error reading metadata.json", e);
                 jsonData.put("json_metadata", new JSONObject());
@@ -385,25 +388,7 @@ public class SupabaseClient {
                 // Push the entire metadata.json file "as it is" to json_metadata
                 // ---------------------------------------------------------
                 try {
-                    File surveyDir = new File(context.getExternalFilesDir(null), "surveys/" + surveyData.getSurveyId());
-                    File metadataFile = new File(surveyDir, "metadata.json");
-
-                    if (metadataFile.exists()) {
-                        // Read file to string
-                        java.io.FileInputStream fis = new java.io.FileInputStream(metadataFile);
-                        byte[] buffer = new byte[fis.available()];
-                        fis.read(buffer);
-                        fis.close();
-                        String jsonString = new String(buffer, "UTF-8");
-                        
-                        // Parse as JSONObject and add to payload
-                        JSONObject fullMetadata = new JSONObject(jsonString);
-                        jsonData.put("json_metadata", fullMetadata);
-                        Log.d(TAG, "Attached metadata.json to json_metadata field (Auth)");
-                    } else {
-                        Log.w(TAG, "metadata.json not found for survey: " + surveyData.getSurveyId());
-                        jsonData.put("json_metadata", new JSONObject()); 
-                    }
+                    jsonData.put("json_metadata", loadExpandedMetadata(surveyData.getSurveyId()));
                 } catch (Exception e) {
                     Log.e(TAG, "Error reading metadata.json", e);
                     jsonData.put("json_metadata", new JSONObject());

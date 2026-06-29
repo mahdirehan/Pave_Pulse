@@ -13,6 +13,7 @@ import android.location.LocationListener;
 import android.location.LocationManager;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.util.Log;
 
@@ -20,6 +21,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.app.ActivityCompat;
 
+import com.example.vianovaandroid.SettingsActivity;
 import com.example.vianovaandroid.detection.Detection;
 import com.example.vianovaandroid.detection.DetectionMetadata;
 import com.google.android.gms.location.FusedLocationProviderClient;
@@ -29,6 +31,8 @@ import com.google.android.gms.location.LocationResult;
 import com.google.android.gms.location.LocationServices;
 import com.google.android.gms.location.Priority;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -59,8 +63,16 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     // State
     private boolean isRecording = false;
     private boolean isPaused = false;
+    private boolean isAutoPaused = false;
     private long pauseStartTime = 0;
     private long totalPausedTime = 0;
+
+    // Auto-pause at 0 km/h (loaded from settings at survey start)
+    private boolean autoPauseEnabled = true;
+    private int autoPauseDwellSeconds = 3;
+    private float autoPauseResumeSpeedKmh = 5.0f;
+    private long stationarySinceTimestamp = 0;
+    private boolean vehicleHasMovedOnce = false;
     private String currentSurveyName;
     private String currentSurveyId;
     private long startTime;
@@ -105,22 +117,40 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     
     // ==================== eIRI Windowed Calculation (matching Python iricode.py) ====================
     // Algorithm: eIRI = alpha * peak + beta * rms
-    // Window: 1 second of vertical acceleration data
+    // Window: distance-based segment of vertical acceleration data
+    private static final String KEY_IRI_INTERVAL_METERS = "iri_interval_meters";
+    private static final float DEFAULT_IRI_INTERVAL_METERS = 10f;
+    private static final int MIN_IRI_SAMPLES = 8;
+    private static final float PARTIAL_WINDOW_DISTANCE_FRACTION = 0.5f;
+
     private float iriAlpha = 0.8f;  // Peak weight
     private float iriBeta = 0.5f;   // RMS weight
-    private static final int IRI_WINDOW_SIZE_MS = 1000; // 1 second window
+    private float iriIntervalMeters = DEFAULT_IRI_INTERVAL_METERS;
     
     // Advanced settings
     private float minSpeedKmh = 20f;
     private float maxSpeedKmh = 100f;
     private float vehicleMultiplier = 1.0f;
     
-    // Buffer for vertical acceleration readings within the current window
+    // IRI Calibration parameters (LCMS alignment)
+    private float noiseThreshold = 0.10f;        // Dead-band threshold for sensor noise
+    private float calibrationFactor = 0.80f;     // Post-calculation scaling factor
+    private float baselineOffset = 0.0f;         // Baseline subtraction for smooth roads
+    private float gravityFilterAlpha = 0.90f;    // Gravity low-pass filter coefficient
+    
+    // Buffer for vertical acceleration readings within the current distance window
     private final List<Float> verticalAccelBuffer = new ArrayList<>();
-    private long windowStartTime = 0;
+    private float iriWindowDistanceM = 0f;
+    private long lastAccelTimestampNs = 0;
     
     // Store all eIRI segments for export (matching Python output structure)
     private final List<IRISegment> iriSegments = new ArrayList<>();
+    
+    // ==================== UI Update Throttling ====================
+    // Limit UI callbacks to 5 Hz (200ms) to reduce main thread load during long surveys
+    private static final long UI_UPDATE_INTERVAL_MS = 200;
+    private long lastAccelUpdateMs = 0;
+    private long lastLocationUpdateMs = 0;
 
     // ==================== Road Sign Detection Log ====================
     /**
@@ -139,6 +169,26 @@ public class SurveyManager implements SensorEventListener, LocationListener {
 
     // ==================== Interval Data Recording ====================
     private final List<IntervalSegment> intervalSegments = new ArrayList<>();
+    
+    // Cap accelerometer samples per interval to prevent OOM on long surveys
+    // ~100 samples = ~2 seconds at 50Hz sensor rate; sufficient for avg/max stats
+    private static final int MAX_ACCEL_SAMPLES_PER_INTERVAL = 100;
+    
+    // Stream writer for intervals - writes to disk during recording to prevent OOM
+    @Nullable private IntervalStreamWriter intervalWriter;
+    @Nullable private File intervalsFilePath;
+    @Nullable private SurveySessionWriter sessionWriter;
+    @Nullable private IriStreamWriter iriWriter;
+    @Nullable private GpsStreamWriter gpsWriter;
+    @Nullable private DetectionStreamWriter detectionWriter;
+    @Nullable private File currentSurveyDir;
+
+    private static final long CHECKPOINT_INTERVAL_MS = 30_000L;
+    private static final double CHECKPOINT_DISTANCE_KM = 0.5;
+    private double lastCheckpointDistanceKm = 0.0;
+    @Nullable private HandlerThread checkpointThread;
+    @Nullable private Handler checkpointHandler;
+    @Nullable private Runnable checkpointRunnable;
     
     // Current interval buffers
     private long intervalStartTime;
@@ -209,7 +259,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     }
     
     /**
-     * Represents a single eIRI segment (1 second window)
+     * Represents a single eIRI segment (distance-based window)
      */
     public static class IRISegment {
         public final int id;
@@ -218,14 +268,19 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         public final double longitude;
         public final float eIRI;
         public final double distanceKm;
+        public final float windowDistanceMeters;
+        public final float speedKmh;
 
-        public IRISegment(int id, long timestamp, double latitude, double longitude, float eIRI, double distanceKm) {
+        public IRISegment(int id, long timestamp, double latitude, double longitude,
+                          float eIRI, double distanceKm, float windowDistanceMeters, float speedKmh) {
             this.id = id;
             this.timestamp = timestamp;
             this.latitude = latitude;
             this.longitude = longitude;
             this.eIRI = eIRI;
             this.distanceKm = distanceKm;
+            this.windowDistanceMeters = windowDistanceMeters;
+            this.speedKmh = speedKmh;
         }
     }
     
@@ -254,6 +309,9 @@ public class SurveyManager implements SensorEventListener, LocationListener {
          * @param surveyId The ID of the current survey for organizing images
          */
         void onImageCaptureTriggered(Location location, String surveyId);
+
+        /** Called when survey pause state changes (manual or auto). */
+        void onPauseStateChanged(boolean isPaused, boolean isAutoPaused);
     }
     
     /**
@@ -271,21 +329,26 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         public final List<Location> locationPoints;
         public final List<IntervalSegment> intervalSegments;
         
-        // Per-IRI readings with GPS coordinates (one entry per ~1 second window)
+        // Per-IRI readings with GPS coordinates (one entry per distance window)
         public final List<IRISegment> iriReadings;
+        public final float iriIntervalMeters;
 
         // Video capture result - all null/0 when video was disabled, hardware
         // unsupported, storage-aborted, or the user opted out at pre-flight.
         @Nullable public final String videoFilePath;
         public final long videoDurationMs;
         public final long videoSizeBytes;
+        
+        // Path to intervals.jsonl file (streamed during recording for OOM prevention)
+        @Nullable public final File intervalsFilePath;
 
         public SurveyResult(String surveyId, String surveyName, long duration, double distance,
                           float avgSpeed, float avgIRI, float maxIRI,
                           int dataPoints, List<Location> locationPoints,
                           List<IntervalSegment> intervalSegments,
-                          List<IRISegment> iriReadings,
-                          @Nullable String videoFilePath, long videoDurationMs, long videoSizeBytes) {
+                          List<IRISegment> iriReadings, float iriIntervalMeters,
+                          @Nullable String videoFilePath, long videoDurationMs, long videoSizeBytes,
+                          @Nullable File intervalsFilePath) {
             this.surveyId = surveyId;
             this.surveyName = surveyName;
             this.duration = duration;
@@ -297,14 +360,21 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             this.locationPoints = locationPoints;
             this.intervalSegments = intervalSegments;
             this.iriReadings = iriReadings;
+            this.iriIntervalMeters = iriIntervalMeters;
             this.videoFilePath = videoFilePath;
             this.videoDurationMs = videoDurationMs;
             this.videoSizeBytes = videoSizeBytes;
+            this.intervalsFilePath = intervalsFilePath;
         }
 
         /** Convenience: true when a video file was successfully recorded for this survey. */
         public boolean hasVideo() {
             return videoFilePath != null;
+        }
+        
+        /** Convenience: true when intervals were streamed to disk. */
+        public boolean hasStreamedIntervals() {
+            return intervalsFilePath != null && intervalsFilePath.exists();
         }
     }
     
@@ -421,6 +491,9 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         this.currentSurveyId = "survey_" + System.currentTimeMillis();
         this.isRecording = true;
         this.isPaused = false;
+        this.isAutoPaused = false;
+        this.stationarySinceTimestamp = 0;
+        this.vehicleHasMovedOnce = false;
         this.startTime = System.currentTimeMillis();
         this.totalPausedTime = 0;
         this.pauseStartTime = 0;
@@ -435,7 +508,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         // Reset IRI calculation buffers
         this.verticalAccelBuffer.clear();
         this.iriSegments.clear();
-        this.windowStartTime = System.currentTimeMillis();
+        this.iriWindowDistanceM = 0f;
+        this.lastAccelTimestampNs = 0;
         
         // Reset Interval buffers
         this.intervalSegments.clear();
@@ -451,12 +525,29 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         // Load capture interval from settings
         SharedPreferences surveyPrefs = context.getSharedPreferences(PREFS_SURVEY_SETTINGS, Context.MODE_PRIVATE);
         this.captureIntervalMeters = surveyPrefs.getFloat(KEY_CAPTURE_INTERVAL, DEFAULT_CAPTURE_INTERVAL);
+        this.iriIntervalMeters = snapIriIntervalMeters(
+                surveyPrefs.getFloat(KEY_IRI_INTERVAL_METERS, DEFAULT_IRI_INTERVAL_METERS));
         
         // Load Advanced Settings
         this.iriAlpha = surveyPrefs.getFloat("iri_alpha", 0.8f);
-        this.iriBeta = surveyPrefs.getFloat("iri_beta", 0.5f);
+        this.iriBeta = surveyPrefs.getFloat("iri_beta", 0.30f);  // Default changed to 0.30 for LCMS alignment
         this.minSpeedKmh = surveyPrefs.getFloat("speed_min_kmh", 20f);
         this.maxSpeedKmh = surveyPrefs.getFloat("speed_max_kmh", 100f);
+
+        this.autoPauseEnabled = surveyPrefs.getBoolean(
+                SettingsActivity.KEY_AUTO_PAUSE_ENABLED, true);
+        this.autoPauseDwellSeconds = surveyPrefs.getInt(
+                SettingsActivity.KEY_AUTO_PAUSE_DWELL_SECONDS,
+                SettingsActivity.DEFAULT_AUTO_PAUSE_DWELL_SECONDS);
+        this.autoPauseResumeSpeedKmh = surveyPrefs.getFloat(
+                SettingsActivity.KEY_AUTO_PAUSE_RESUME_SPEED_KMH,
+                SettingsActivity.DEFAULT_AUTO_PAUSE_RESUME_SPEED_KMH);
+        
+        // Load IRI Calibration Settings (LCMS alignment)
+        this.noiseThreshold = surveyPrefs.getFloat("noise_threshold", 0.10f);
+        this.calibrationFactor = surveyPrefs.getFloat("iri_calibration_factor", 0.80f);
+        this.baselineOffset = surveyPrefs.getFloat("iri_baseline_offset", 0.0f);
+        this.gravityFilterAlpha = surveyPrefs.getFloat("gravity_filter_alpha", 0.90f);
         
         // Determine Vehicle Multiplier
         int vehicleType = surveyPrefs.getInt("vehicle_type", 0); 
@@ -470,6 +561,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         
         Log.d(TAG, String.format("Survey Config: Alpha=%.2f, Beta=%.2f, VehicleMult=%.2f, Speed=%.0f-%.0f", 
               iriAlpha, iriBeta, vehicleMultiplier, minSpeedKmh, maxSpeedKmh));
+        Log.d(TAG, String.format("IRI Calibration: NoiseThreshold=%.2f, CalibFactor=%.2f, BaselineOffset=%.2f, GravityAlpha=%.2f",
+              noiseThreshold, calibrationFactor, baselineOffset, gravityFilterAlpha));
 
         this.lastCaptureLocation = null;
         this.imagesCaptured = 0;
@@ -485,8 +578,38 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         this.videoFilePath = null;
         this.videoDurationMs = 0L;
         this.videoSizeBytes  = 0L;
+        
+        // Initialize stream writers for incremental disk persistence (crash recovery)
+        closeStreamWriters();
+        stopCheckpointTimer();
+        lastCheckpointDistanceKm = 0.0;
+        try {
+            File surveysDir = new File(context.getExternalFilesDir(null), "surveys");
+            currentSurveyDir = new File(surveysDir, currentSurveyId);
+            if (!currentSurveyDir.exists()) {
+                currentSurveyDir.mkdirs();
+            }
+            intervalWriter = new IntervalStreamWriter(currentSurveyDir);
+            intervalsFilePath = intervalWriter.getOutputFile();
+            iriWriter = new IriStreamWriter(currentSurveyDir);
+            gpsWriter = new GpsStreamWriter(currentSurveyDir);
+            detectionWriter = new DetectionStreamWriter(currentSurveyDir);
+            sessionWriter = new SurveySessionWriter(currentSurveyDir);
+            sessionWriter.writeInitialSession(buildSessionSnapshot());
+            startCheckpointTimer();
+            Log.d(TAG, "Stream writers initialized for " + currentSurveyId);
+        } catch (IOException e) {
+            Log.e(TAG, "Failed to initialize stream writers", e);
+            intervalWriter = null;
+            intervalsFilePath = null;
+            iriWriter = null;
+            gpsWriter = null;
+            detectionWriter = null;
+            sessionWriter = null;
+        }
 
         Log.d(TAG, "Image capture interval set to: " + captureIntervalMeters + " meters");
+        Log.d(TAG, "IRI distance interval set to: " + iriIntervalMeters + " meters");
         
         // Start collecting data
         startLocationUpdates();
@@ -588,6 +711,13 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             DetectionMetadata meta = DetectionMetadata.fromDetection(
                     detection, currentSurveyId, detectionFrameCounter++, imageReference);
             detectionLog.add(meta);
+            if (detectionWriter != null) {
+                try {
+                    detectionWriter.writeDetection(meta);
+                } catch (IOException e) {
+                    Log.e(TAG, "Failed to stream detection", e);
+                }
+            }
         }
     }
 
@@ -649,16 +779,25 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             Log.w(TAG, "stopService failed", e);
         }
         
-        // Process any remaining data in the buffer before stopping
-        if (!verticalAccelBuffer.isEmpty()) {
+        // Process any remaining partial distance window before stopping
+        if (!verticalAccelBuffer.isEmpty()
+                && iriWindowDistanceM >= iriIntervalMeters * PARTIAL_WINDOW_DISTANCE_FRACTION
+                && verticalAccelBuffer.size() >= MIN_IRI_SAMPLES) {
             processIRIWindow();
         }
         
         // Save any partial interval data that hasn't been recorded yet
         savePartialIntervalIfNeeded();
+
+        markInterrupted();
+
+        closeStreamWriters();
+        stopCheckpointTimer();
         
         isRecording = false;
         isPaused = false;
+        isAutoPaused = false;
+        stationarySinceTimestamp = 0;
         
         long currentTime = System.currentTimeMillis();
         // If we were paused, we shouldn't add the paused duration since pauseStartTime
@@ -685,10 +824,37 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             new ArrayList<>(locationPoints),
             new ArrayList<>(intervalSegments),
             new ArrayList<>(iriSegments),
+            iriIntervalMeters,
             videoFilePath,
             videoDurationMs,
-            videoSizeBytes
+            videoSizeBytes,
+            intervalsFilePath
         );
+        
+        // ==================== Memory Cleanup ====================
+        // Clear all buffers after building result to free memory immediately.
+        // This is critical for long surveys to prevent OOM on subsequent operations.
+        int locCount = locationPoints.size();
+        int segCount = intervalSegments.size();
+        int iriCount = iriSegments.size();
+        
+        locationPoints.clear();
+        intervalSegments.clear();
+        iriSegments.clear();
+        verticalAccelBuffer.clear();
+        intervalPath.clear();
+        intervalSpeeds.clear();
+        intervalVerticalAccels.clear();
+        intervalHorizontalAccels.clear();
+        intervalIRIs.clear();
+        clearDetectionLog();
+        
+        // Unregister sensors and stop GPS to prevent further callbacks
+        unregisterSensors();
+        stopLocationUpdates();
+        
+        Log.d(TAG, "Survey buffers cleared: " + locCount + " locations, " + 
+              segCount + " intervals, " + iriCount + " IRI segments freed");
         
         // Safe listener capture
         final SurveyDataListener currentListener = this.listener;
@@ -700,7 +866,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         Log.d(TAG, "Survey stopped: " + currentSurveyName + 
               ", Duration: " + duration + "s, Distance: " + totalDistance + "km" +
               ", Avg eIRI: " + avgIRI + ", Max eIRI: " + maxIRI + 
-              ", IRI Readings: " + iriSegments.size() + ", Intervals: " + intervalSegments.size());
+              ", IRI Readings: " + iriCount + ", Intervals: " + segCount);
         
         return result;
     }
@@ -719,36 +885,147 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         return isPaused;
     }
 
-    /**
-     * Pause the survey
-     */
-    public void pauseSurvey() {
-        if (isRecording && !isPaused) {
-            isPaused = true;
-            pauseStartTime = System.currentTimeMillis();
-            Log.d(TAG, "Survey paused");
-        }
+    /** True when paused automatically because the vehicle stopped. */
+    public boolean isAutoPaused() {
+        return isAutoPaused;
     }
 
     /**
-     * Resume the survey
+     * Pause the survey (manual). If already auto-paused, converts to manual control
+     * so auto-resume will not occur when the vehicle moves again.
+     */
+    public void pauseSurvey() {
+        if (!isRecording) {
+            return;
+        }
+        if (isPaused) {
+            if (isAutoPaused) {
+                isAutoPaused = false;
+                Log.d(TAG, "Manual takeover while auto-paused");
+                notifyPauseStateChanged();
+            }
+            return;
+        }
+        applyPause(System.currentTimeMillis(), false);
+    }
+
+    /**
+     * Resume the survey (manual).
      */
     public void resumeSurvey() {
-        if (isRecording && isPaused) {
-            isPaused = false;
-            totalPausedTime += (System.currentTimeMillis() - pauseStartTime);
-            pauseStartTime = 0;
-            
-            // We do NOT reset windowStartTime here because the user might want continuous reading logic,
-            // or we might want to start a new window. For eIRI, keeping the window going but ignoring data
-            // during pause is effectively handled by processIRIWindow checks, but the time check 
-            // `currentTime - windowStartTime >= IRI_WINDOW_SIZE_MS` will likely be true immediately 
-            // on resume if pause was long. This means one window might be a mix of pre-pause and post-pause
-            // if we don't reset. Resetting windowStartTime ensures a fresh 1-second window starts.
-            windowStartTime = System.currentTimeMillis();
-            verticalAccelBuffer.clear(); // Clear old partial buffer
-            
-            Log.d(TAG, "Survey resumed");
+        if (!isRecording || !isPaused) {
+            return;
+        }
+        isAutoPaused = false;
+        stationarySinceTimestamp = 0;
+        applyResume(false);
+    }
+
+    private void applyPause(long effectivePauseStartMs, boolean auto) {
+        if (!isRecording || isPaused) {
+            return;
+        }
+
+        isPaused = true;
+        isAutoPaused = auto;
+        pauseStartTime = effectivePauseStartMs;
+
+        iriWindowDistanceM = 0f;
+        resetIriWindowState();
+        savePartialIntervalIfNeeded();
+
+        Log.d(TAG, auto ? "Survey auto-paused" : "Survey paused");
+        notifyPauseStateChanged();
+    }
+
+    private void applyResume(boolean fromAuto) {
+        if (!isRecording || !isPaused) {
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        if (pauseStartTime > 0) {
+            totalPausedTime += (now - pauseStartTime);
+        }
+        pauseStartTime = 0;
+        isPaused = false;
+        isAutoPaused = false;
+
+        iriWindowDistanceM = 0f;
+        lastAccelTimestampNs = 0;
+        verticalAccelBuffer.clear();
+        beginFreshInterval();
+        stationarySinceTimestamp = 0;
+
+        Log.d(TAG, fromAuto ? "Survey auto-resumed" : "Survey resumed");
+        notifyPauseStateChanged();
+    }
+
+    private void autoPause() {
+        if (!autoPauseEnabled || !isRecording || isPaused || !vehicleHasMovedOnce) {
+            return;
+        }
+        long pauseStart = stationarySinceTimestamp > 0
+                ? stationarySinceTimestamp
+                : System.currentTimeMillis();
+        stationarySinceTimestamp = 0;
+        applyPause(pauseStart, true);
+    }
+
+    private void autoResume() {
+        if (!isRecording || !isPaused || !isAutoPaused) {
+            return;
+        }
+        applyResume(true);
+    }
+
+    private void beginFreshInterval() {
+        intervalPath.clear();
+        intervalSpeeds.clear();
+        intervalVerticalAccels.clear();
+        intervalHorizontalAccels.clear();
+        intervalIRIs.clear();
+        intervalStartTime = System.currentTimeMillis();
+        if (lastLocation != null) {
+            intervalStartLocation = lastLocation;
+            lastIntervalEndLocation = lastLocation;
+            intervalPath.add(lastLocation);
+        } else {
+            intervalStartLocation = null;
+            lastIntervalEndLocation = null;
+        }
+    }
+
+    private void notifyPauseStateChanged() {
+        final SurveyDataListener currentListener = this.listener;
+        if (currentListener != null) {
+            final boolean paused = isPaused;
+            final boolean auto = isAutoPaused;
+            mainHandler.post(() -> currentListener.onPauseStateChanged(paused, auto));
+        }
+    }
+
+    private void evaluateAutoPauseState(long now) {
+        if (!isRecording || !autoPauseEnabled) {
+            return;
+        }
+
+        if (currentSpeed >= autoPauseResumeSpeedKmh) {
+            vehicleHasMovedOnce = true;
+        }
+
+        if (!isPaused) {
+            if (vehicleHasMovedOnce && currentSpeed == 0f) {
+                if (stationarySinceTimestamp == 0) {
+                    stationarySinceTimestamp = now;
+                } else if (now - stationarySinceTimestamp >= autoPauseDwellSeconds * 1000L) {
+                    autoPause();
+                }
+            } else {
+                stationarySinceTimestamp = 0;
+            }
+        } else if (isAutoPaused && currentSpeed >= autoPauseResumeSpeedKmh) {
+            autoResume();
         }
     }
     
@@ -820,8 +1097,13 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     // ==================== eIRI Calculation (matching Python iricode.py) ====================
     
     /**
-     * Calculate eIRI for the current window using the Python algorithm:
-     * eIRI = alpha * peak + beta * rms
+     * Calculate eIRI for the current window using the calibrated algorithm:
+     * rawIRI = (alpha * peak + beta * rms) * vehicleMultiplier
+     * eIRI = max(0, rawIRI * calibrationFactor - baselineOffset)
+     * 
+     * The calibration factor and baseline offset are tuned for LCMS alignment:
+     * - calibrationFactor scales overall output to match LCMS ground-truth
+     * - baselineOffset subtracts residual bias from smooth-road readings
      * 
      * @param accelerations List of vertical acceleration values in the window
      * @return Calculated eIRI value
@@ -846,50 +1128,81 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         // Calculate RMS (Root Mean Square)
         float rms = (float) Math.sqrt(sumSquares / accelerations.size());
         
-        // Calculate eIRI using the Python formula with dynamic settings
-        float eIRI = (this.iriAlpha * peak + this.iriBeta * rms) * this.vehicleMultiplier;
+        // Calculate raw eIRI using the base formula
+        float rawIRI = (this.iriAlpha * peak + this.iriBeta * rms) * this.vehicleMultiplier;
         
-        Log.d(TAG, String.format("Window IRI: peak=%.3f, rms=%.3f, eIRI=%.3f (samples=%d)", 
-            peak, rms, eIRI, accelerations.size()));
+        // Apply LCMS calibration: scale and subtract baseline
+        float eIRI = Math.max(0f, rawIRI * this.calibrationFactor - this.baselineOffset);
+        
+        Log.d(TAG, String.format("Window IRI: peak=%.3f, rms=%.3f, rawIRI=%.3f, eIRI=%.3f (samples=%d)", 
+            peak, rms, rawIRI, eIRI, accelerations.size()));
         
         return eIRI;
     }
     
     /**
-     * Process the acceleration buffer when window is complete
+     * Snap a stored IRI interval to the allowed 5/10/15/20 m steps.
      */
-    private void processIRIWindow() {
-        if (verticalAccelBuffer.isEmpty()) {
-            return;
+    private static float snapIriIntervalMeters(float value) {
+        float snapped = Math.round(value / 5f) * 5f;
+        if (snapped < 5f) return 5f;
+        if (snapped > 20f) return 20f;
+        return snapped;
+    }
+
+    private void resetIriWindowState() {
+        verticalAccelBuffer.clear();
+        lastAccelTimestampNs = 0;
+    }
+
+    /**
+     * Close all completed distance windows. Multiple windows may close in one accelerometer tick
+     * when distance has overshot the interval threshold.
+     */
+    private void closeIriWindowsIfReady() {
+        while (iriWindowDistanceM >= iriIntervalMeters) {
+            if (verticalAccelBuffer.size() < MIN_IRI_SAMPLES) {
+                break;
+            }
+            if (!processIRIWindow()) {
+                break;
+            }
+            iriWindowDistanceM -= iriIntervalMeters;
         }
-        
-        // CHECK SPEED LIMITS
-        // Only enforce min speed check if we are actually moving significantly to avoid noise when stopped
-        // But the requirement says "Data valid only between 20-100".
-        // However, user might be stopped at a light. We should probably just skip processing IRI 
-        // for that window if speed is out of range, but keep recording GPS path?
-        // The prompt said: "flag or discard segments recorded under or over"
-        // Here we will discard the IRI calculation for this window but keep the window time moving.
-        
+    }
+
+    /**
+     * Process the acceleration buffer when a distance window is complete.
+     *
+     * @return true if eIRI was calculated and stored, false if the window was skipped
+     */
+    private boolean processIRIWindow() {
+        if (verticalAccelBuffer.isEmpty()) {
+            return false;
+        }
+
+        if (verticalAccelBuffer.size() < MIN_IRI_SAMPLES) {
+            Log.d(TAG, "Skipping IRI window: only " + verticalAccelBuffer.size() + " samples");
+            iriWindowDistanceM = 0f;
+            resetIriWindowState();
+            return false;
+        }
+
         boolean isSpeedValid = currentSpeed >= minSpeedKmh && currentSpeed <= maxSpeedKmh;
-        
-        // Exception: Always allow calculation if speed is 0 (stopped) so we don't record huge bumps when handling the phone? 
-        // Actually, Roadroid says "IRI values are not recorded if driving under 20km/h".
-        // So we strictly enforce the range.
-        
+
         if (!isSpeedValid) {
              Log.d(TAG, "Skipping IRI Window: Speed " + currentSpeed + " outside range (" + minSpeedKmh + "-" + maxSpeedKmh + ")");
-             verticalAccelBuffer.clear();
-             windowStartTime = System.currentTimeMillis();
-             return;
+             iriWindowDistanceM = 0f;
+             resetIriWindowState();
+             return false;
         }
-        
+
         // Calculate eIRI for this window
         float windowIRI = calculateWindowIRI(verticalAccelBuffer);
-        
+
         // Update current IRI (for real-time display)
         currentIRI = windowIRI;
-        
+
         // Update statistics
         if (isRecording && !isPaused) {
             iriSum += windowIRI;
@@ -897,10 +1210,10 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             if (windowIRI > maxIRI) {
                 maxIRI = windowIRI;
             }
-            
+
             // Add to interval buffer
             intervalIRIs.add(windowIRI);
-            
+
             // Store segment with GPS coordinates
             IRISegment segment = new IRISegment(
                 iriSegments.size(),
@@ -908,31 +1221,35 @@ public class SurveyManager implements SensorEventListener, LocationListener {
                 currentLatitude,
                 currentLongitude,
                 windowIRI,
-                totalDistance
+                totalDistance,
+                iriIntervalMeters,
+                currentSpeed
             );
             iriSegments.add(segment);
-            
-            Log.d(TAG, String.format("IRI Segment #%d: eIRI=%.2f at (%.6f, %.6f), distance=%.3f km",
-                segment.id, segment.eIRI, segment.latitude, segment.longitude, segment.distanceKm));
+
+            if (iriWriter != null) {
+                try {
+                    iriWriter.writeReading(segment);
+                } catch (IOException e) {
+                    Log.e(TAG, "Failed to stream IRI reading", e);
+                }
+            }
+
+            Log.d(TAG, String.format("IRI Segment #%d: eIRI=%.2f at (%.6f, %.6f), distance=%.3f km, window=%.0fm, speed=%.1f km/h",
+                segment.id, segment.eIRI, segment.latitude, segment.longitude, segment.distanceKm,
+                segment.windowDistanceMeters, segment.speedKmh));
         }
-        
+
         // Notify listener with new IRI value
-        // Safe listener capture for thread safety
         final SurveyDataListener currentListener = this.listener;
-        
+
         if (currentListener != null) {
             final float iri = currentIRI;
-            mainHandler.post(() -> {
-                // Use captured currentListener which is guaranteed non-null if we got here?
-                // Actually if we entered the if, currentListener is not null.
-                // However, the lambda executes later. currentListener is final and captured, so it remains non-null.
-                currentListener.onIRIUpdate(iri, getIRIStatus(iri));
-            });
+            mainHandler.post(() -> currentListener.onIRIUpdate(iri, getIRIStatus(iri)));
         }
-        
-        // Clear buffer for next window
-        verticalAccelBuffer.clear();
-        windowStartTime = System.currentTimeMillis();
+
+        resetIriWindowState();
+        return true;
     }
     
     // ==================== Sensor Event Handling ====================
@@ -961,8 +1278,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         calibratedValues[1] = event.values[1] + yOffset;
         calibratedValues[2] = event.values[2] + zOffset;
         
-        // Low-pass filter to separate gravity
-        final float alpha = 0.85f;
+        // Low-pass filter to separate gravity (configurable alpha for LCMS alignment)
+        final float alpha = this.gravityFilterAlpha;
         gravityValues[0] = alpha * gravityValues[0] + (1 - alpha) * calibratedValues[0];
         gravityValues[1] = alpha * gravityValues[1] + (1 - alpha) * calibratedValues[1];
         gravityValues[2] = alpha * gravityValues[2] + (1 - alpha) * calibratedValues[2];
@@ -972,18 +1289,38 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         linearAcceleration[1] = calibratedValues[1] - gravityValues[1];
         linearAcceleration[2] = calibratedValues[2] - gravityValues[2];
         
-        // Calculate vertical acceleration (X and Y axes in portrait mode)
-        float verticalAccel = (float) Math.sqrt(
-            linearAcceleration[0] * linearAcceleration[0] + 
-            linearAcceleration[1] * linearAcceleration[1]
+        // Calculate vertical acceleration using gravity-vector projection (LCMS alignment)
+        // This produces signed values and is orientation-independent
+        float gMag = (float) Math.sqrt(
+            gravityValues[0] * gravityValues[0] +
+            gravityValues[1] * gravityValues[1] +
+            gravityValues[2] * gravityValues[2]
         );
+        
+        float verticalAccel;
+        if (gMag > 0.5f) {
+            // Project linear acceleration onto gravity unit vector (true vertical)
+            // Dot product gives signed vertical acceleration
+            verticalAccel = (
+                linearAcceleration[0] * gravityValues[0] +
+                linearAcceleration[1] * gravityValues[1] +
+                linearAcceleration[2] * gravityValues[2]
+            ) / gMag;
+        } else {
+            // Fallback during sensor warm-up: use old magnitude method
+            verticalAccel = (float) Math.sqrt(
+                linearAcceleration[0] * linearAcceleration[0] + 
+                linearAcceleration[1] * linearAcceleration[1]
+            );
+        }
         
         // Calculate horizontal acceleration (Z-axis)
         float horizontalAccel = Math.abs(linearAcceleration[2]);
         
-        // Apply thresholds
-        if (verticalAccel < 0.02f) verticalAccel = 0;
-        if (horizontalAccel < 0.02f) horizontalAccel = 0;
+        // Apply configurable noise threshold (dead-band filter for LCMS alignment)
+        // Uses Math.abs() since verticalAccel is now signed from gravity projection
+        if (Math.abs(verticalAccel) < noiseThreshold) verticalAccel = 0f;
+        if (Math.abs(horizontalAccel) < noiseThreshold) horizontalAccel = 0f;
         
         // Smoothing for display purposes
         final float smoothingFactor = 0.5f;
@@ -994,37 +1331,48 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         if (smoothedVerticalAccel > 20f) smoothedVerticalAccel = 20f;
         if (smoothedHorizontalAccel > 20f) smoothedHorizontalAccel = 20f;
         
-        // Collect data for current interval
+        // Collect data for current interval (capped to prevent OOM on long surveys)
         if (isRecording && !isPaused) {
-            intervalVerticalAccels.add(smoothedVerticalAccel);
-            intervalHorizontalAccels.add(smoothedHorizontalAccel);
+            if (intervalVerticalAccels.size() < MAX_ACCEL_SAMPLES_PER_INTERVAL) {
+                intervalVerticalAccels.add(smoothedVerticalAccel);
+                intervalHorizontalAccels.add(smoothedHorizontalAccel);
+            }
         }
         
-        // ==================== Windowed eIRI Calculation ====================
-        // Initialize window start time if needed
-        if (windowStartTime == 0) {
-            windowStartTime = System.currentTimeMillis();
-        }
-        
-        // Add vertical acceleration to buffer (raw, unsmoothed for accurate IRI calculation)
-        verticalAccelBuffer.add(verticalAccel);
-        
-        // Check if window is complete (1 second has passed)
-        long currentTime = System.currentTimeMillis();
-        if (currentTime - windowStartTime >= IRI_WINDOW_SIZE_MS) {
-            // Process the window and calculate eIRI
-            processIRIWindow();
+        // ==================== Distance-Windowed eIRI Calculation ====================
+        if (isRecording && !isPaused) {
+            long timestampNs = event.timestamp;
+            if (lastAccelTimestampNs > 0) {
+                float dtSeconds = (timestampNs - lastAccelTimestampNs) / 1_000_000_000f;
+                if (dtSeconds > 0f && dtSeconds < 1.0f
+                        && currentSpeed >= minSpeedKmh && currentSpeed <= maxSpeedKmh) {
+                    iriWindowDistanceM += (currentSpeed / 3.6f) * dtSeconds;
+                }
+            }
+            lastAccelTimestampNs = timestampNs;
+
+            // Raw, unsmoothed vertical acceleration for accurate IRI calculation
+            verticalAccelBuffer.add(verticalAccel);
+            closeIriWindowsIfReady();
         }
         
         // Notify listener with acceleration updates (for HUD display)
-        // Safe listener capture pattern
-        final SurveyDataListener currentListener = this.listener;
-        
-        if (currentListener != null) {
-            mainHandler.post(() -> {
-                // Use captured variable - safe from NPE even if this.listener becomes null
-                currentListener.onAccelerationUpdate(smoothedVerticalAccel, smoothedHorizontalAccel);
-            });
+        // Throttled to 5 Hz to reduce main thread load during long surveys
+        long now = System.currentTimeMillis();
+        if (now - lastAccelUpdateMs >= UI_UPDATE_INTERVAL_MS) {
+            lastAccelUpdateMs = now;
+            
+            // Safe listener capture pattern
+            final SurveyDataListener currentListener = this.listener;
+            
+            if (currentListener != null) {
+                final float vertAccel = smoothedVerticalAccel;
+                final float horizAccel = smoothedHorizontalAccel;
+                mainHandler.post(() -> {
+                    // Use captured variable - safe from NPE even if this.listener becomes null
+                    currentListener.onAccelerationUpdate(vertAccel, horizAccel);
+                });
+            }
         }
     }
     
@@ -1051,7 +1399,9 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         if (currentSpeed < 1.8f) { // Less than 0.5 m/s = stationary
             currentSpeed = 0f;
         }
-        
+
+        evaluateAutoPauseState(System.currentTimeMillis());
+
         // Distance calculation
         if (isRecording && !isPaused && lastLocation != null) {
             float segmentDistance = lastLocation.distanceTo(location) / 1000f; // km
@@ -1063,6 +1413,25 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         // Store location point during recording
         if (isRecording && !isPaused) {
             locationPoints.add(location);
+
+            if (gpsWriter != null) {
+                try {
+                    gpsWriter.writePoint(
+                            location.getLatitude(),
+                            location.getLongitude(),
+                            location.getAccuracy(),
+                            currentSpeed,
+                            location.getTime(),
+                            totalDistance);
+                } catch (IOException e) {
+                    Log.e(TAG, "Failed to stream GPS point", e);
+                }
+            }
+
+            if (totalDistance - lastCheckpointDistanceKm >= CHECKPOINT_DISTANCE_KM) {
+                lastCheckpointDistanceKm = totalDistance;
+                checkpointSession();
+            }
             
             // Interval tracking - buffer data regardless of GPS accuracy
             if (intervalStartLocation == null) {
@@ -1096,20 +1465,28 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         else if (currentAccuracy < 100) signalStrength = 2;
         else signalStrength = 1;
         
-        // Notify listener
-        // Safe listener capture
-        final SurveyDataListener currentListener = this.listener;
-        
-        if (currentListener != null) {
-            final float speed = currentSpeed;
-            final double distance = totalDistance;
-            final int signal = signalStrength;
-            mainHandler.post(() -> {
-                currentListener.onSpeedUpdate(speed);
-                currentListener.onLocationUpdate(currentLatitude, currentLongitude, currentAccuracy);
-                currentListener.onDistanceUpdate(distance);
-                currentListener.onGpsSignalUpdate(signal);
-            });
+        // Notify listener (throttled to 5 Hz to reduce main thread load)
+        long now = System.currentTimeMillis();
+        if (now - lastLocationUpdateMs >= UI_UPDATE_INTERVAL_MS) {
+            lastLocationUpdateMs = now;
+            
+            // Safe listener capture
+            final SurveyDataListener currentListener = this.listener;
+            
+            if (currentListener != null) {
+                final float speed = currentSpeed;
+                final double distance = totalDistance;
+                final int signal = signalStrength;
+                final double lat = currentLatitude;
+                final double lng = currentLongitude;
+                final float accuracy = currentAccuracy;
+                mainHandler.post(() -> {
+                    currentListener.onSpeedUpdate(speed);
+                    currentListener.onLocationUpdate(lat, lng, accuracy);
+                    currentListener.onDistanceUpdate(distance);
+                    currentListener.onGpsSignalUpdate(signal);
+                });
+            }
         }
     }
     
@@ -1209,6 +1586,17 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             new ArrayList<>(intervalIRIs)
         );
 
+        // Stream to disk immediately to prevent OOM on long surveys
+        if (intervalWriter != null) {
+            try {
+                intervalWriter.writeInterval(segment);
+            } catch (IOException e) {
+                Log.e(TAG, "Failed to stream interval to disk", e);
+            }
+        }
+        
+        // Also keep in memory for backwards compatibility with SurveyResult
+        // Note: For very long surveys, consider removing this to save memory
         intervalSegments.add(segment);
         
         Log.d(TAG, String.format("Interval segment #%d recorded: %.2fm, avgIRI=%.2f, maxIRI=%.2f", 
@@ -1272,6 +1660,112 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             recordIntervalSegment(location, distanceSinceLastInterval);
             lastIntervalEndLocation = location;
         }
+    }
+
+    // ==================== Session checkpoint (crash recovery) ====================
+
+    @NonNull
+    private SurveySessionWriter.SessionSnapshot buildSessionSnapshot() {
+        SurveySessionWriter.SessionSnapshot snapshot = new SurveySessionWriter.SessionSnapshot();
+        snapshot.surveyId = currentSurveyId;
+        snapshot.surveyName = currentSurveyName;
+        snapshot.startTimeMs = startTime;
+        snapshot.iriIntervalMeters = iriIntervalMeters;
+        snapshot.captureIntervalMeters = captureIntervalMeters;
+        snapshot.distanceKm = totalDistance;
+        long now = System.currentTimeMillis();
+        long paused = totalPausedTime;
+        if (isPaused && pauseStartTime > 0) {
+            paused += (now - pauseStartTime);
+        }
+        snapshot.durationSec = Math.max(0L, (now - startTime - paused) / 1000L);
+        snapshot.avgIRI = dataPoints > 0 ? iriSum / dataPoints : 0f;
+        snapshot.maxIRI = maxIRI;
+        snapshot.dataPoints = dataPoints;
+        snapshot.intervalCount = intervalWriter != null
+                ? intervalWriter.getIntervalsWritten()
+                : intervalSegments.size();
+        snapshot.iriReadingCount = iriWriter != null
+                ? iriWriter.getReadingsWritten()
+                : iriSegments.size();
+        snapshot.imagesCaptured = imagesCaptured;
+        snapshot.lastLatitude = currentLatitude;
+        snapshot.lastLongitude = currentLongitude;
+        return snapshot;
+    }
+
+    /** Periodic checkpoint while recording (also callable from crash hooks). */
+    public void checkpointSession() {
+        if (!isRecording || sessionWriter == null) return;
+        try {
+            sessionWriter.writeCheckpoint(
+                    buildSessionSnapshot(), SurveySessionWriter.STATUS_RECORDING);
+        } catch (IOException e) {
+            Log.e(TAG, "checkpointSession failed", e);
+        }
+    }
+
+    /** Best-effort mark before unexpected teardown; recovery skips if later completed. */
+    public void markInterrupted() {
+        if (sessionWriter == null) return;
+        try {
+            sessionWriter.writeCheckpoint(
+                    buildSessionSnapshot(), SurveySessionWriter.STATUS_INTERRUPTED);
+        } catch (IOException e) {
+            Log.e(TAG, "markInterrupted failed", e);
+        }
+    }
+
+    private void startCheckpointTimer() {
+        stopCheckpointTimer();
+        checkpointThread = new HandlerThread("SurveyCheckpoint");
+        checkpointThread.start();
+        checkpointHandler = new Handler(checkpointThread.getLooper());
+        checkpointRunnable = new Runnable() {
+            @Override
+            public void run() {
+                checkpointSession();
+                if (checkpointHandler != null && isRecording) {
+                    checkpointHandler.postDelayed(this, CHECKPOINT_INTERVAL_MS);
+                }
+            }
+        };
+        checkpointHandler.postDelayed(checkpointRunnable, CHECKPOINT_INTERVAL_MS);
+    }
+
+    private void stopCheckpointTimer() {
+        if (checkpointHandler != null && checkpointRunnable != null) {
+            checkpointHandler.removeCallbacks(checkpointRunnable);
+        }
+        if (checkpointThread != null) {
+            checkpointThread.quitSafely();
+            checkpointThread = null;
+        }
+        checkpointHandler = null;
+        checkpointRunnable = null;
+    }
+
+    private void closeStreamWriters() {
+        if (intervalWriter != null) {
+            Log.d(TAG, "Interval stream writer closed: "
+                    + intervalWriter.getIntervalsWritten() + " intervals");
+            intervalWriter.close();
+            intervalWriter = null;
+        }
+        if (iriWriter != null) {
+            iriWriter.close();
+            iriWriter = null;
+        }
+        if (gpsWriter != null) {
+            gpsWriter.close();
+            gpsWriter = null;
+        }
+        if (detectionWriter != null) {
+            detectionWriter.close();
+            detectionWriter = null;
+        }
+        sessionWriter = null;
+        currentSurveyDir = null;
     }
     
     /**

@@ -25,6 +25,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.Toolbar;
@@ -41,6 +42,8 @@ import androidx.work.WorkManager;
 
 import com.example.vianovaandroid.data.GpsPoint;
 import com.example.vianovaandroid.data.SupabaseClient;
+import com.example.vianovaandroid.survey.SurveyCatalog;
+import com.example.vianovaandroid.survey.SurveyPersistence;
 import com.example.vianovaandroid.data.SurveyData;
 import com.example.vianovaandroid.worker.DetectionCsvWorker;
 import com.example.vianovaandroid.worker.ImageZipWorker;
@@ -53,11 +56,9 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -67,8 +68,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
@@ -137,12 +136,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
     }
 
     private void clearAllSurveys() {
-        File surveysDir = new File(getExternalFilesDir(null), "surveys");
-        if (surveysDir.exists()) {
-            deleteRecursive(surveysDir);
-            // Recreate the surveys directory
-            surveysDir.mkdirs();
-        }
+        SurveyCatalog.deleteAll(this);
         surveys.clear();
         adapter.notifyDataSetChanged();
         updateEmptyState();
@@ -151,28 +145,12 @@ public class SurveyHistoryActivity extends AppCompatActivity {
 
     private void deleteSurvey(SurveyData survey) {
         try {
-            File surveysDir = new File(getExternalFilesDir(null), "surveys");
-            File surveyDir = new File(surveysDir, survey.getSurveyId());
-            if (surveyDir.exists()) {
-                deleteRecursive(surveyDir);
-            }
+            SurveyCatalog.deleteSurvey(this, survey.getSurveyId());
             Toast.makeText(this, "Survey deleted", Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             Log.e(TAG, "Error deleting survey: " + e.getMessage());
             Toast.makeText(this, "Error deleting survey", Toast.LENGTH_SHORT).show();
         }
-    }
-
-    private void deleteRecursive(File fileOrDirectory) {
-        if (fileOrDirectory.isDirectory()) {
-            File[] files = fileOrDirectory.listFiles();
-            if (files != null) {
-                for (File child : files) {
-                    deleteRecursive(child);
-                }
-            }
-        }
-        fileOrDirectory.delete();
     }
 
     private void setupRecyclerView() {
@@ -215,217 +193,14 @@ public class SurveyHistoryActivity extends AppCompatActivity {
 
     private void loadSavedSurveys() {
         try {
-            File surveysDir = new File(getExternalFilesDir(null), "surveys");
-            Log.d(TAG, "Loading surveys from: " + surveysDir.getAbsolutePath());
-            
-            if (!surveysDir.exists() || !surveysDir.isDirectory()) {
-                Log.d(TAG, "Surveys directory does not exist");
-                updateEmptyState();
-                return;
-            }
-
-            // Clear existing surveys
             surveys.clear();
-
-            File[] surveyDirs = surveysDir.listFiles();
-            Log.d(TAG, "Found " + (surveyDirs != null ? surveyDirs.length : 0) + " survey directories");
-            
-            if (surveyDirs == null) {
-                Log.d(TAG, "No survey directories found");
-                updateEmptyState();
-                return;
-            }
-
-            for (File surveyDir : surveyDirs) {
-                if (surveyDir.isDirectory()) {
-                    Log.d(TAG, "Checking survey directory: " + surveyDir.getName());
-                    File metadataFile = new File(surveyDir, "metadata.json");
-                    if (metadataFile.exists()) {
-                        Log.d(TAG, "Found metadata file: " + metadataFile.getAbsolutePath());
-                        try {
-                            StringBuilder content = new StringBuilder();
-                            try (BufferedReader reader = new BufferedReader(new FileReader(metadataFile))) {
-                                String line;
-                                while ((line = reader.readLine()) != null) {
-                                    content.append(line);
-                                }
-                            }
-
-                            Log.d(TAG, "Parsing metadata for survey: " + surveyDir.getName());
-                            JSONObject metadata = new JSONObject(content.toString());
-                            
-                            SurveyData survey = new SurveyData();
-                            survey.setSurveyId(metadata.getString("surveyId"));
-                            survey.setSurveyName(metadata.getString("surveyName"));
-                            
-                            // Parse startTime - handle both string format and long format for backward compatibility
-                            String startTimeStr = metadata.getString("startTime");
-                            Date startTime = null;
-
-                            // 1. Try ISO 8601 (Current format)
-                            try {
-                                SimpleDateFormat isoFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
-                                isoFormat.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
-                                startTime = isoFormat.parse(startTimeStr);
-                            } catch (Exception e1) {
-                                // 2. Try Long (Legacy)
-                                try {
-                                    long startTimeMs = Long.parseLong(startTimeStr);
-                                    startTime = new Date(startTimeMs);
-                                } catch (NumberFormatException e2) {
-                                    // 3. Try legacy string format
-                                    try {
-                                        SimpleDateFormat timeFormat = new SimpleDateFormat("MMM dd, yyyy h:mm:ss a", Locale.US);
-                                        startTime = timeFormat.parse(startTimeStr);
-                                    } catch (Exception e3) {
-                                        Log.e(TAG, "Error parsing startTime: " + startTimeStr);
-                                        startTime = new Date(); // Use current time as fallback
-                                    }
-                                }
-                            }
-                            survey.setStartTime(startTime);
-                            
-                            // Parse additional metrics
-                            if (metadata.has("distanceKm")) {
-                                survey.setTotalDistance(metadata.getDouble("distanceKm"));
-                            }
-                            
-                            // Initialize lists
-                            List<GpsPoint> allGpsPoints = new ArrayList<>();
-                            List<Float> allSpeeds = new ArrayList<>();
-                            List<Float> allVertAccels = new ArrayList<>();
-                            List<Float> allHorizAccels = new ArrayList<>();
-                            
-                            // Parse intervals if available
-                            if (metadata.has("intervals")) {
-                                JSONArray intervals = metadata.getJSONArray("intervals");
-                                for (int i = 0; i < intervals.length(); i++) {
-                                    JSONObject interval = intervals.getJSONObject(i);
-                                    
-                                    // Parse GPS Path
-                                    if (interval.has("gpsPath")) {
-                                        JSONArray gpsArr = interval.getJSONArray("gpsPath");
-                                        for (int j = 0; j < gpsArr.length(); j++) {
-                                            JSONArray point = gpsArr.getJSONArray(j);
-                                            if (point.length() >= 2) {
-                                                // Create GpsPoint (using 0 for altitude/timestamp as they aren't preserved in basic metadata)
-                                                // Ideally timestamps could be interpolated from interval start/end
-                                                allGpsPoints.add(new GpsPoint(
-                                                    point.getDouble(0), // Lat
-                                                    point.getDouble(1), // Lng
-                                                    0.0,                // Altitude
-                                                    0                   // Timestamp
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    
-                                    // Parse Speeds
-                                    if (interval.has("speeds")) {
-                                        JSONArray speedsArr = interval.getJSONArray("speeds");
-                                        for (int j = 0; j < speedsArr.length(); j++) {
-                                            allSpeeds.add((float) speedsArr.getDouble(j));
-                                        }
-                                    }
-                                    
-                                    // Parse Accelerations
-                                    if (interval.has("verticalAccelerations")) {
-                                        JSONArray vertArr = interval.getJSONArray("verticalAccelerations");
-                                        for (int j = 0; j < vertArr.length(); j++) {
-                                            allVertAccels.add((float) vertArr.getDouble(j));
-                                        }
-                                    }
-                                    
-                                    // Horizontal accelerations might not be in older files, but check if we add them
-                                    // Note: MainActivity saves "verticalAccelerations" but seemingly not "horizontalAccelerations" in the arrays section?
-                                    // Checking MainActivity again... it saves "iriValues", "verticalAccelerations", "speeds".
-                                    // It does NOT save horizontal accelerations array in the interval object!
-                                    // Only average/max stats.
-                                }
-                            }
-                            
-                            survey.setGpsPath(allGpsPoints);
-                            survey.setSpeeds(allSpeeds);
-                            survey.setVerticalAccelerations(allVertAccels);
-                            // horizontal accelerations are missing from JSON arrays in MainActivity, so we leave empty or estimated
-                            survey.setHorizontalAccelerations(allHorizAccels);
-
-                            // Set Start/End coordinates from GPS path if available
-                            if (!allGpsPoints.isEmpty()) {
-                                GpsPoint start = allGpsPoints.get(0);
-                                survey.setStartLatitude(start.getLatitude());
-                                survey.setStartLongitude(start.getLongitude());
-                                
-                                GpsPoint end = allGpsPoints.get(allGpsPoints.size() - 1);
-                                survey.setEndLatitude(end.getLatitude());
-                                survey.setEndLongitude(end.getLongitude());
-                            } else {
-                                // Fallback to interval bounds if gps path parsing failed but bounds exist
-                                if (metadata.has("intervals")) {
-                                    JSONArray intervals = metadata.getJSONArray("intervals");
-                                    if (intervals.length() > 0) {
-                                        JSONObject first = intervals.getJSONObject(0);
-                                        if (first.has("startLatitude")) survey.setStartLatitude(first.getDouble("startLatitude"));
-                                        if (first.has("startLongitude")) survey.setStartLongitude(first.getDouble("startLongitude"));
-                                        
-                                        JSONObject last = intervals.getJSONObject(intervals.length() - 1);
-                                        if (last.has("endLatitude")) survey.setEndLatitude(last.getDouble("endLatitude"));
-                                        if (last.has("endLongitude")) survey.setEndLongitude(last.getDouble("endLongitude"));
-                                    }
-                                }
-                            }
-
-                            // Handle field name variations (averageSpeed vs averageSpeedKmh)
-                            if (metadata.has("averageSpeed")) {
-                                survey.setAverageSpeed((float) metadata.getDouble("averageSpeed"));
-                            } else if (metadata.has("averageSpeedKmh")) {
-                                survey.setAverageSpeed((float) metadata.getDouble("averageSpeedKmh"));
-                            }
-
-                            // Handle field name variations (averageVerticalAcceleration vs averageVerticalAccelerationMss)
-                            if (metadata.has("averageVerticalAcceleration")) {
-                                survey.setAverageVerticalAcceleration((float) metadata.getDouble("averageVerticalAcceleration"));
-                            } else if (metadata.has("averageVerticalAccelerationMss")) {
-                                survey.setAverageVerticalAcceleration((float) metadata.getDouble("averageVerticalAccelerationMss"));
-                            }
-                            
-                            // Calculate average horizontal acceleration from intervals if not in root
-                            if (metadata.has("intervals")) {
-                                JSONArray intervals = metadata.getJSONArray("intervals");
-                                double sumHoriz = 0;
-                                int count = 0;
-                                for (int i = 0; i < intervals.length(); i++) {
-                                    JSONObject interval = intervals.getJSONObject(i);
-                                    if (interval.has("averageHorizontalAccelerationMss")) {
-                                        sumHoriz += interval.getDouble("averageHorizontalAccelerationMss");
-                                        count++;
-                                    }
-                                }
-                                if (count > 0) {
-                                    survey.setAverageHorizontalAcceleration(sumHoriz / count);
-                                }
-                            }
-                            
-                            surveys.add(survey);
-                            Log.d(TAG, "Successfully loaded survey: " + survey.getSurveyName() + " (ID: " + survey.getSurveyId() + ")");
-                        } catch (Exception e) {
-                            Log.e(TAG, "Error loading survey from " + metadataFile.getPath(), e);
-                        }
-                    }
-                }
-            }
-
-            // Sort surveys by date (newest first)
-            Collections.sort(surveys, (s1, s2) -> s2.getStartTime().compareTo(s1.getStartTime()));
-            
+            surveys.addAll(SurveyCatalog.loadAll(this));
             Log.d(TAG, "Loaded " + surveys.size() + " surveys");
-            
-            // Update UI
+
             runOnUiThread(() -> {
                 updateEmptyState();
                 adapter.notifyDataSetChanged();
             });
-
         } catch (Exception e) {
             Log.e(TAG, "Error loading surveys", e);
             Toast.makeText(this, "Error loading surveys: " + e.getMessage(), Toast.LENGTH_LONG).show();
@@ -512,22 +287,49 @@ public class SurveyHistoryActivity extends AppCompatActivity {
         if (supabaseClient == null) {
             supabaseClient = new SupabaseClient(this);
         }
-        
+
         supabaseClient.uploadSurveyData(survey, new SupabaseClient.SupabaseCallback() {
             @Override
             public void onSuccess(JSONObject result) {
-                runOnUiThread(() -> 
-                    Toast.makeText(SurveyHistoryActivity.this, 
-                        "Survey uploaded successfully", Toast.LENGTH_SHORT).show());
+                runOnUiThread(() -> {
+                    try {
+                        int supabaseId = result != null ? result.optInt("id", -1) : -1;
+                        if (supabaseId > 0) {
+                            SurveyCatalog.markUploaded(
+                                    SurveyHistoryActivity.this,
+                                    survey.getSurveyId(),
+                                    supabaseId);
+                        }
+                        updateSurveyUploadState(survey.getSurveyId(), supabaseId);
+                        Toast.makeText(SurveyHistoryActivity.this,
+                                "Survey uploaded successfully", Toast.LENGTH_SHORT).show();
+                    } catch (Exception e) {
+                        Log.e(TAG, "Failed to persist upload status", e);
+                        Toast.makeText(SurveyHistoryActivity.this,
+                                "Uploaded, but failed to save local status", Toast.LENGTH_SHORT).show();
+                    }
+                });
             }
 
             @Override
             public void onError(String error) {
-                runOnUiThread(() -> 
-                    Toast.makeText(SurveyHistoryActivity.this, 
+                runOnUiThread(() ->
+                    Toast.makeText(SurveyHistoryActivity.this,
                         "Upload failed: " + error, Toast.LENGTH_SHORT).show());
             }
         });
+    }
+
+    private void updateSurveyUploadState(String surveyId, int supabaseSurveyId) {
+        for (int i = 0; i < surveys.size(); i++) {
+            SurveyData item = surveys.get(i);
+            if (item.getSurveyId().equals(surveyId)) {
+                item.setUploadStatus(SurveyData.UPLOAD_STATUS_UPLOADED);
+                item.setSupabaseSurveyId(supabaseSurveyId > 0 ? supabaseSurveyId : null);
+                adapter.notifyItemChanged(i);
+                break;
+            }
+        }
     }
 
     // Inner class for the adapter
@@ -559,6 +361,8 @@ public class SurveyHistoryActivity extends AppCompatActivity {
 
         class ViewHolder extends RecyclerView.ViewHolder {
             private final TextView surveyName;
+            private final TextView recoveredBadge;
+            private final TextView uploadedBadge;
             private final TextView surveyId;
             private final TextView surveyDate;
             private final TextView avgSpeed;
@@ -573,6 +377,8 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             ViewHolder(View view) {
                 super(view);
                 surveyName = view.findViewById(R.id.surveyName);
+                recoveredBadge = view.findViewById(R.id.recoveredBadge);
+                uploadedBadge = view.findViewById(R.id.uploadedBadge);
                 surveyId = view.findViewById(R.id.surveyId);
                 surveyDate = view.findViewById(R.id.surveyDate);
                 avgSpeed = view.findViewById(R.id.avgSpeed);
@@ -587,6 +393,20 @@ public class SurveyHistoryActivity extends AppCompatActivity {
 
             void bind(SurveyData survey) {
                 surveyName.setText(survey.getSurveyName());
+                if (SurveyPersistence.RECOVERY_STATUS_RECOVERED.equals(survey.getRecoveryStatus())) {
+                    recoveredBadge.setVisibility(View.VISIBLE);
+                } else {
+                    recoveredBadge.setVisibility(View.GONE);
+                }
+                if (survey.isUploaded()) {
+                    uploadedBadge.setVisibility(View.VISIBLE);
+                    uploadToCloudButton.setText("UPLOADED");
+                    uploadToCloudButton.setEnabled(false);
+                } else {
+                    uploadedBadge.setVisibility(View.GONE);
+                    uploadToCloudButton.setText("UPLOAD TO CLOUD");
+                    uploadToCloudButton.setEnabled(true);
+                }
                 surveyId.setText("Survey ID: " + survey.getSurveyId());
                 surveyDate.setText(new SimpleDateFormat("MMM dd, yyyy HH:mm", Locale.US)
                     .format(survey.getStartTime()));

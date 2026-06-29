@@ -11,6 +11,7 @@ import java.text.SimpleDateFormat;
 import java.util.List;
 import java.util.Locale;
 import com.example.vianovaandroid.data.SurveyData;
+import com.example.vianovaandroid.survey.SurveyPersistence;
 
 public class SurveyAdapter extends RecyclerView.Adapter<SurveyAdapter.SurveyViewHolder> {
     private List<SurveyData> surveys;
@@ -42,6 +43,13 @@ public class SurveyAdapter extends RecyclerView.Adapter<SurveyAdapter.SurveyView
     public void onBindViewHolder(@NonNull SurveyViewHolder holder, int position) {
         SurveyData survey = surveys.get(position);
         holder.nameText.setText(survey.getSurveyName());
+        if (holder.recoveredBadge != null) {
+            if (SurveyPersistence.RECOVERY_STATUS_RECOVERED.equals(survey.getRecoveryStatus())) {
+                holder.recoveredBadge.setVisibility(View.VISIBLE);
+            } else {
+                holder.recoveredBadge.setVisibility(View.GONE);
+            }
+        }
         holder.dateText.setText(dateFormat.format(survey.getStartTime()));
         
         // Set survey ID
@@ -87,6 +95,7 @@ public class SurveyAdapter extends RecyclerView.Adapter<SurveyAdapter.SurveyView
 
     static class SurveyViewHolder extends RecyclerView.ViewHolder {
         TextView nameText;
+        TextView recoveredBadge;
         TextView dateText;
         TextView surveyIdText;
         TextView statsText;
@@ -97,6 +106,7 @@ public class SurveyAdapter extends RecyclerView.Adapter<SurveyAdapter.SurveyView
         SurveyViewHolder(View view) {
             super(view);
             nameText = view.findViewById(R.id.surveyName);
+            recoveredBadge = view.findViewById(R.id.recoveredBadge);
             dateText = view.findViewById(R.id.surveyDate);
             surveyIdText = view.findViewById(R.id.surveyId);
             statsText = view.findViewById(R.id.surveyStats);

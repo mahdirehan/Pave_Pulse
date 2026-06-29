@@ -21,3 +21,9 @@ best.pt
 best_saved_model/
 calibration_image_sample_data_20x128x128x3_float32.npy
 data.yaml
+
+# Local prompt/spec documents (not part of app source)
+*.docx
+*.pdf
+PaveAgent_*.docx
+PaveAgent_*.pdf

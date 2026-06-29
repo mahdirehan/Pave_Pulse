@@ -22,6 +22,7 @@ import com.example.vianovaandroid.data.Survey;
 import com.example.vianovaandroid.data.SurveyDatabase;
 import com.example.vianovaandroid.detection.DetectionMetadata;
 import com.example.vianovaandroid.survey.SurveyManager;
+import com.example.vianovaandroid.survey.SurveyPersistence;
 import com.example.vianovaandroid.ui.home.HomeFragment;
 import com.example.vianovaandroid.ui.survey.ActiveSurveyFragment;
 import com.example.vianovaandroid.worker.VideoOverlayWorker;
@@ -311,12 +312,14 @@ public class MainActivity extends AppCompatActivity
             .setMessage(message)
             .setPositiveButton("Save & Upload Later", (dialog, which) -> {
                 saveSurvey(result);
-                // Navigate back to home
                 getSupportFragmentManager().popBackStack();
+                showHomeFragment();
                 Toast.makeText(this, "Survey saved successfully", Toast.LENGTH_SHORT).show();
             })
             .setNegativeButton("Discard", (dialog, which) -> {
+                SurveyPersistence.discardSurvey(this, result.surveyId);
                 getSupportFragmentManager().popBackStack();
+                showHomeFragment();
                 Toast.makeText(this, "Survey discarded", Toast.LENGTH_SHORT).show();
             })
             .setCancelable(false)
@@ -326,279 +329,15 @@ public class MainActivity extends AppCompatActivity
     private void saveSurvey(SurveyManager.SurveyResult result) {
         databaseExecutor.execute(() -> {
             try {
-                // 1. Save to Room Database (Legacy/Backup)
-                Survey survey = new Survey();
-                survey.id = result.surveyId; // Use the ID from SurveyManager
-                survey.name = result.surveyName;
-                long startTimeMs = System.currentTimeMillis() - result.duration * 1000;
-                survey.startTime = new Date(startTimeMs);
-                survey.endTime = new Date();
-                survey.isCompleted = false; // Not uploaded yet
-                survey.distance = result.distance;
-                survey.averageSpeed = result.avgSpeed;
-                
-                try {
-                    SurveyDatabase.getInstance(this).surveyDao().insert(survey);
-                    Log.d(TAG, "Survey saved to database: " + survey.id);
-                } catch (android.database.sqlite.SQLiteConstraintException e) {
-                    Log.w(TAG, "Survey already exists in database: " + survey.id);
-                }
-
-                // 2. Save to JSON file (Required for SurveyHistoryActivity)
-                File surveysDir = new File(getExternalFilesDir(null), "surveys");
-                File surveyDir = new File(surveysDir, result.surveyId);
-                
-                // Ensure directory exists (it might have been created by image capture)
-                if (!surveyDir.exists()) {
-                    surveyDir.mkdirs();
-                }
-
-                // ==================== Root Metadata Construction ====================
-                JSONObject metadata = new JSONObject();
-                
-                // ISO 8601 Date Format
-                SimpleDateFormat isoFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
-                isoFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
-                
-                // 1. Identity
-                metadata.put("surveyId", result.surveyId);
-                metadata.put("surveyName", result.surveyName);
-                
-                // 2. Time
-                metadata.put("startTime", isoFormat.format(new Date(startTimeMs)));
-                metadata.put("endTime", isoFormat.format(new Date()));
-                metadata.put("duration", result.duration);
-                
-                // 3. Summary Stats
-                metadata.put("distanceKm", result.distance);
-                metadata.put("dataPoints", result.dataPoints);
-                
-                // 4. Aggregates
-                metadata.put("averageSpeedKmh", result.avgSpeed);
-                // Calculate maxSpeed from intervals if not available in result (adding simple fallback)
-                float maxSpeed = 0f;
-                for (SurveyManager.IntervalSegment seg : result.intervalSegments) {
-                    if (seg.maxSpeed > maxSpeed) maxSpeed = seg.maxSpeed;
-                }
-                metadata.put("maxSpeedKmh", maxSpeed);
-                
-                metadata.put("averageVerticalAccelerationMss", result.avgIRI); // Mapping avgIRI to this field
-                metadata.put("averageIRI", result.avgIRI);
-                metadata.put("maxIRI", result.maxIRI);
-                
-                // ==================== Video Metadata ====================
-                // Include video info if a video was successfully recorded
-                if (result.hasVideo()) {
-                    metadata.put("videoPath", result.videoFilePath);
-                    metadata.put("videoDurationMs", result.videoDurationMs);
-                    metadata.put("videoSizeBytes", result.videoSizeBytes);
-                    Log.d(TAG, "Video metadata added: " + result.videoFilePath);
-                }
-
-                // ==================== Interval Segments Construction ====================
-                JSONArray intervalsArray = new JSONArray();
-                for (SurveyManager.IntervalSegment segment : result.intervalSegments) {
-                    JSONObject intervalObj = new JSONObject();
-                    
-                    // 1. Time
-                    intervalObj.put("startTime", isoFormat.format(new Date(segment.startTime)));
-                    intervalObj.put("endTime", isoFormat.format(new Date(segment.endTime)));
-                    
-                    // 2. Location
-                    intervalObj.put("startLatitude", segment.startLatitude);
-                    intervalObj.put("startLongitude", segment.startLongitude);
-                    intervalObj.put("endLatitude", segment.endLatitude);
-                    intervalObj.put("endLongitude", segment.endLongitude);
-                    // Convert meters to Kilometers for consistency with root distance
-                    intervalObj.put("totalDistanceKm", segment.totalDistance / 1000.0);
-                    
-                    // 3. Speed
-                    intervalObj.put("averageSpeedKmh", segment.averageSpeed);
-                    intervalObj.put("maxSpeedKmh", segment.maxSpeed);
-                    
-                    // 4. Acceleration
-                    intervalObj.put("averageVerticalAccelerationMss", segment.averageVerticalAcceleration);
-                    intervalObj.put("maxVerticalAccelerationMss", segment.maxVerticalAcceleration);
-                    intervalObj.put("averageHorizontalAccelerationMss", segment.averageHorizontalAcceleration);
-                    intervalObj.put("maxHorizontalAccelerationMss", segment.maxHorizontalAcceleration);
-                    
-                    // 5. IRI
-                    intervalObj.put("averageIRI", segment.averageIRI);
-                    intervalObj.put("maxIRI", segment.maxIRI);
-                    
-                    // 6. Raw Data Arrays
-                    // GPS Path [[lat, lng], ...]
-                    JSONArray gpsPathArr = new JSONArray();
-                    for (List<Double> point : segment.gpsPath) {
-                        JSONArray pointArr = new JSONArray();
-                        pointArr.put(point.get(0)); // Lat
-                        pointArr.put(point.get(1)); // Lng
-                        gpsPathArr.put(pointArr);
-                    }
-                    intervalObj.put("gpsPath", gpsPathArr);
-                    
-                    // Speeds
-                    JSONArray speedsArr = new JSONArray();
-                    for (Float speed : segment.speeds) {
-                        speedsArr.put(speed);
-                    }
-                    intervalObj.put("speeds", speedsArr);
-                    
-                    // Vertical Accelerations
-                    JSONArray vertAccelArr = new JSONArray();
-                    for (Float accel : segment.verticalAccelerations) {
-                        vertAccelArr.put(accel);
-                    }
-                    intervalObj.put("verticalAccelerations", vertAccelArr);
-                    
-                    // IRI Values
-                    JSONArray iriArr = new JSONArray();
-                    for (Float iri : segment.iriValues) {
-                        iriArr.put(iri);
-                    }
-                    intervalObj.put("iriValues", iriArr);
-                    
-                    intervalsArray.put(intervalObj);
-                }
-                
-                metadata.put("intervals", intervalsArray);
-                
-                // ==================== IRI Readings with GPS Coordinates ====================
-                // Each entry represents a ~1 second IRI window with its GPS position
-                JSONArray iriReadingsArr = new JSONArray();
-                for (SurveyManager.IRISegment reading : result.iriReadings) {
-                    JSONObject iriObj = new JSONObject();
-                    iriObj.put("id", reading.id);
-                    iriObj.put("timestamp", isoFormat.format(new Date(reading.timestamp)));
-                    iriObj.put("latitude", reading.latitude);
-                    iriObj.put("longitude", reading.longitude);
-                    iriObj.put("eIRI", reading.eIRI);
-                    iriObj.put("distanceKm", reading.distanceKm);
-                    iriReadingsArr.put(iriObj);
-                }
-                metadata.put("iriReadings", iriReadingsArr);
-                
-                Log.d(TAG, "IRI readings with GPS: " + iriReadingsArr.length() + " entries");
-
-                File metadataFile = new File(surveyDir, "metadata.json");
-                try (FileOutputStream fos = new FileOutputStream(metadataFile);
-                     OutputStreamWriter writer = new OutputStreamWriter(fos, StandardCharsets.UTF_8)) {
-                    writer.write(metadata.toString(4)); // Indent with 4 spaces
-                    writer.flush();
-                }
-                
-                Log.d(TAG, "Survey metadata saved to JSON: " + metadataFile.getAbsolutePath());
-
-                // Save road sign detections to a sidecar JSON. Skipped silently
-                // if detection was disabled or no signs were seen during the survey.
-                saveDetectionsJson(surveyDir,
-                        SurveyManager.getInstance(this).getDetectionLog());
-
-                // Generate KML
-                generateKml(result, surveyDir);
-
-                // Bake detection overlays into the recorded mp4 in the background.
-                // The worker is a no-op when there's no video or no detections.
-                scheduleVideoOverlayProcessing(result.surveyId, result.surveyName);
-
+                SurveyPersistence.saveFromResult(
+                        this, result, SurveyPersistence.SaveMode.COMPLETED);
             } catch (Exception e) {
                 Log.e(TAG, "Error saving survey", e);
-                runOnUiThread(() -> 
+                runOnUiThread(() ->
                     Toast.makeText(this, "Error saving survey data", Toast.LENGTH_SHORT).show()
                 );
             }
         });
-    }
-
-    /**
-     * Enqueue a {@link VideoOverlayWorker} to burn detection boxes + labels into
-     * the survey's mp4. Runs asynchronously after the survey is saved so the
-     * user can navigate away immediately; processing typically takes seconds
-     * to tens of seconds depending on video length and device.
-     *
-     * <p>Uses {@link ExistingWorkPolicy#KEEP} so accidentally enqueuing twice
-     * for the same survey is a no-op rather than a double-encode.
-     */
-    private void scheduleVideoOverlayProcessing(@NonNull String surveyId,
-                                                @androidx.annotation.Nullable String surveyName) {
-        Data input = new Data.Builder()
-                .putString(VideoOverlayWorker.KEY_SURVEY_ID, surveyId)
-                .putString(VideoOverlayWorker.KEY_SURVEY_NAME, surveyName)
-                .build();
-
-        OneTimeWorkRequest req = new OneTimeWorkRequest.Builder(VideoOverlayWorker.class)
-                .setInputData(input)
-                .addTag("video_overlay")
-                .addTag(surveyId)
-                .build();
-
-        WorkManager.getInstance(getApplicationContext())
-                .enqueueUniqueWork(
-                        "video_overlay_" + surveyId,
-                        ExistingWorkPolicy.KEEP,
-                        req);
-        Log.d(TAG, "Enqueued video overlay worker for survey " + surveyId);
-    }
-
-    /**
-     * Persist the in-memory detection log to {@code <surveyDir>/detections.json}.
-     * Pretty-printed Gson output keeps the file human-readable and easy to diff.
-     * No-ops when the log is empty (detection disabled or nothing seen).
-     */
-    private void saveDetectionsJson(File surveyDir, List<DetectionMetadata> detections) {
-        if (detections == null || detections.isEmpty()) {
-            Log.d(TAG, "No detections to save (log empty)");
-            return;
-        }
-        try {
-            File detectionsFile = new File(surveyDir, "detections.json");
-            Gson gson = new GsonBuilder().setPrettyPrinting().create();
-            try (FileOutputStream fos = new FileOutputStream(detectionsFile);
-                 OutputStreamWriter writer = new OutputStreamWriter(fos, StandardCharsets.UTF_8)) {
-                gson.toJson(detections, writer);
-                writer.flush();
-            }
-            Log.d(TAG, "Saved " + detections.size() + " detections to "
-                    + detectionsFile.getAbsolutePath());
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to save detections.json", e);
-        }
-    }
-
-    private void generateKml(SurveyManager.SurveyResult result, File surveyDir) {
-        try {
-            StringBuilder kml = new StringBuilder();
-            kml.append("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
-            kml.append("<kml xmlns=\"http://www.opengis.net/kml/2.2\">\n");
-            kml.append("  <Document>\n");
-            kml.append("    <name>").append(result.surveyName).append("</name>\n");
-            kml.append("    <Placemark>\n");
-            kml.append("      <LineString>\n");
-            kml.append("        <coordinates>");
-            
-            for (android.location.Location loc : result.locationPoints) {
-                kml.append(loc.getLongitude()).append(",")
-                   .append(loc.getLatitude()).append(",")
-                   .append(loc.getAltitude()).append(" ");
-            }
-            
-            kml.append("</coordinates>\n");
-            kml.append("      </LineString>\n");
-            kml.append("    </Placemark>\n");
-            kml.append("  </Document>\n");
-            kml.append("</kml>");
-            
-            File kmlFile = new File(surveyDir, result.surveyId + ".kml");
-            try (FileOutputStream fos = new FileOutputStream(kmlFile);
-                 OutputStreamWriter writer = new OutputStreamWriter(fos, StandardCharsets.UTF_8)) {
-                writer.write(kml.toString());
-            }
-            
-            Log.d(TAG, "Survey KML saved: " + kmlFile.getAbsolutePath());
-            
-        } catch (Exception e) {
-            Log.e(TAG, "Error generating KML", e);
-        }
     }
 
     // ==================== Lifecycle ====================
@@ -613,8 +352,6 @@ public class MainActivity extends AppCompatActivity
                     .setMessage("Are you sure you want to stop the current survey?")
                     .setPositiveButton("Stop", (dialog, which) -> {
                         SurveyManager.getInstance(this).stopSurvey();
-                        getSupportFragmentManager().popBackStack();
-                        showHomeFragment();
                     })
                     .setNegativeButton("Continue Recording", null)
                     .show();

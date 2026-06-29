@@ -15,6 +15,12 @@
     <string name="menu_slideshow">Slideshow</string>
     <string name="title_home">Home</string>
 
+    <!-- New Survey Dialog -->
+    <string name="new_survey">New Survey</string>
+    <string name="enter_survey_name">Enter survey name</string>
+    <string name="start_survey">Start</string>
+    <string name="recent_survey_names">Recent survey names</string>
+
     <string name="about_text">Via Nova Android is a road survey application designed to help assess road conditions and collect valuable data about road infrastructure.
 
     Features:
@@ -52,4 +58,41 @@
     <string name="detection_min_confidence_label">Minimum Confidence</string>
     <string name="detection_min_confidence_help">Detections below this threshold are hidden. Higher = fewer false positives.</string>
     <string name="detection_export_label">Export Detections</string>
+
+    <!-- IRI Distance Interval -->
+    <string name="iri_distance_interval_section_title">IRI Sampling</string>
+    <string name="iri_distance_interval_label">IRI Distance Interval (meters)</string>
+    <string name="iri_distance_interval_help">Controls how often eIRI is calculated along the road. Takes effect on the next survey start. Independent of image capture interval.</string>
+
+    <!-- IRI Calibration (LCMS Alignment) -->
+    <string name="iri_calibration_section_title">IRI Calibration</string>
+    <string name="iri_noise_threshold_label">Noise Threshold (m/s²)</string>
+    <string name="iri_noise_threshold_help">Filters sensor noise floor. Higher values reduce false readings on smooth roads.</string>
+    <string name="iri_calibration_factor_label">Calibration Factor</string>
+    <string name="iri_calibration_factor_help">Scales overall IRI output. Adjust to match LCMS ground-truth measurements.</string>
+    <string name="iri_baseline_offset_label">Baseline Offset</string>
+    <string name="iri_baseline_offset_help">Subtracts residual bias from smooth-road readings.</string>
+    <string name="iri_reset_defaults_button">Reset to Calibrated Defaults</string>
+    <string name="iri_defaults_reset_toast">IRI calibration reset to defaults</string>
+
+    <!-- Auto-Pause at 0 km/h -->
+    <string name="auto_pause_section_title">Auto-Pause</string>
+    <string name="auto_pause_enable_label">Auto-Pause When Stopped</string>
+    <string name="auto_pause_summary">Automatically pauses the survey when the vehicle stops, and resumes when it moves again. Prevents false IRI spikes from phone handling at red lights.</string>
+    <string name="auto_pause_advanced">Advanced</string>
+    <string name="auto_pause_dwell_label">Dwell Time Before Pause (seconds)</string>
+    <string name="auto_pause_resume_speed_label">Resume Speed Threshold (km/h)</string>
+    <string name="auto_pause_hud_label">AUTO-PAUSED</string>
+    <string name="auto_pause_toast">Stopped — survey auto-paused</string>
+
+    <!-- Storage Tips Help -->
+    <string name="help_storage_tips">Help</string>
+    <string name="storage_tips_title">Long Survey Storage Tips</string>
+    <string name="storage_tips_header">Free: %1$d MB\nEstimated for 10 km: %2$d MB</string>
+    <string name="storage_tips_intro">Tips for long surveys:</string>
+    <string name="storage_tip_interval">Increase image capture interval to 20-50m in Settings</string>
+    <string name="storage_tip_video_quality">Consider HD or SD quality instead of FHD</string>
+    <string name="storage_tip_disable_video">Or disable video for very long surveys</string>
+    <string name="storage_tip_detection">Detection adds ~50% to image size</string>
+    <string name="open_settings">Open Settings</string>
 </resources>

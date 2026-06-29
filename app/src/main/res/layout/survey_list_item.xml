@@ -22,6 +22,36 @@
             android:textColor="#DE000000"/>
 
         <TextView
+            android:id="@+id/recoveredBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Recovered"
+            android:textSize="12sp"
+            android:textColor="#FFFFFF"
+            android:background="#FF9800"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="2dp"
+            android:paddingBottom="2dp"
+            android:layout_marginTop="4dp"
+            android:visibility="gone"/>
+
+        <TextView
+            android:id="@+id/uploadedBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Uploaded"
+            android:textSize="12sp"
+            android:textColor="#FFFFFF"
+            android:background="#4CAF50"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="2dp"
+            android:paddingBottom="2dp"
+            android:layout_marginTop="4dp"
+            android:visibility="gone"/>
+
+        <TextView
             android:id="@+id/surveyId"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
