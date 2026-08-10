@@ -17,7 +17,6 @@ import androidx.work.Worker;
 import androidx.work.WorkerParameters;
 
 import com.example.vianovaandroid.R;
-import com.example.vianovaandroid.SettingsActivity;
 import com.example.vianovaandroid.detection.DetectionMetadata;
 import com.example.vianovaandroid.video.DetectionTimeline;
 import com.example.vianovaandroid.video.VideoOverlayProcessor;

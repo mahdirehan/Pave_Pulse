@@ -84,19 +84,8 @@
             android:theme="@style/Theme.VIANOVAANDROID.NoActionBar"
             android:label="Paveagent" />
 
-        <activity 
-            android:name=".SurveyHistoryActivity"
-            android:exported="false"
-            android:parentActivityName=".MainActivity">
-            <meta-data
-                android:name="android.support.PARENT_ACTIVITY"
-                android:value=".MainActivity" />
-        </activity>
-
-        <activity
-            android:name=".SettingsActivity"
-            android:label="Settings"
-            android:parentActivityName=".MainActivity" />
+        <!-- SurveyHistoryActivity and SettingsActivity are gone: both are now tabs
+             hosted by MainActivity. -->
 
         <!-- Both re-parented to MainActivity: their former parents were the Settings and
              History Activities, which are now tabs inside MainActivity. -->

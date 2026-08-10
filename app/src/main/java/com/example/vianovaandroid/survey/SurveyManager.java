@@ -23,7 +23,6 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.app.ActivityCompat;
 
-import com.example.vianovaandroid.SettingsActivity;
 import com.example.vianovaandroid.detection.Detection;
 import com.example.vianovaandroid.detection.DetectionMetadata;
 import com.google.android.gms.location.FusedLocationProviderClient;

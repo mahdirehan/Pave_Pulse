@@ -11,7 +11,6 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 
 import com.example.vianovaandroid.R;
-import com.example.vianovaandroid.SettingsActivity;
 
 import java.io.File;
 
@@ -120,15 +119,16 @@ public final class SurveyStorageTips {
         return tips;
     }
 
+    /**
+     * The dialog no longer offers an "Open Settings" button: its only entry point is
+     * StorageSettingsFragment, so the reader is already inside Settings.
+     */
     public static void showTipsDialog(@NonNull Context context,
                                       @NonNull CharSequence message) {
         new AlertDialog.Builder(context)
                 .setTitle(R.string.storage_tips_title)
                 .setMessage(message)
                 .setPositiveButton(android.R.string.ok, null)
-                .setNegativeButton(R.string.open_settings, (d, w) -> {
-                    context.startActivity(new Intent(context, SettingsActivity.class));
-                })
                 .show();
     }
 }
