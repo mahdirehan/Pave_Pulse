@@ -36,6 +36,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
 /**
  * SurveyManager - Handles GPS, Sensor data collection and survey recording.
@@ -101,6 +106,36 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     private float captureIntervalMeters = DEFAULT_CAPTURE_INTERVAL;
     private Location lastCaptureLocation = null;
     private int imagesCaptured = 0;
+
+    // ==================== PCI capture mode ====================
+    // NOTE: captureIntervalMeters is deliberately NOT reused for PCI. It also drives
+    // checkAndRecordInterval(), so overloading it would silently change IRI interval
+    // segmentation. PCI keeps its own interval and only checkAndTriggerImageCapture reads it.
+    private boolean pciMode = false;
+    /** User-configured PCI spacing in metres. */
+    private float pciIntervalMeters = SettingsActivity.DEFAULT_PCI_CAPTURE_INTERVAL;
+    /**
+     * Spacing actually in force. Captures are serial, so the tightest achievable spacing is
+     * speed x shutter latency; when the configured interval is below that we widen rather than
+     * drop triggers, which keeps coverage uniform instead of stuttering.
+     */
+    private volatile float pciEffectiveIntervalMeters = SettingsActivity.DEFAULT_PCI_CAPTURE_INTERVAL;
+    /** Smoothed shutter-to-file latency reported by the fragment. 0 until the first capture. */
+    private volatile double pciCaptureLatencyMs = 0.0;
+    private static final float PCI_PACE_SAFETY = 1.2f;   // absorbs 1-2 Hz GPS quantisation
+    private float pciMountHeightM = SettingsActivity.DEFAULT_PCI_MOUNT_HEIGHT_M;
+    private int pciRecordsWritten = 0;
+    private int pciSkippedTriggers = 0;
+    @Nullable private String pciImageResolution = null;
+    private int pciJpegQuality = 0;
+
+    // Mount pitch/roll, averaged from gravity over a short stationary window at survey start.
+    private long mountPitchSampleUntilMs = 0L;
+    private double gravitySumX = 0, gravitySumY = 0, gravitySumZ = 0;
+    private int gravitySampleCount = 0;
+    private float mountPitchDeg = 0f;
+    private float mountRollDeg = 0f;
+    private boolean mountPitchValid = false;
 
     // ==================== Video Capture Result ====================
     // Populated by SurveyForegroundService on VideoRecordEvent.Finalize. Read at stopSurvey()
@@ -181,6 +216,14 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     @Nullable private IriStreamWriter iriWriter;
     @Nullable private GpsStreamWriter gpsWriter;
     @Nullable private DetectionStreamWriter detectionWriter;
+    @Nullable private PciStreamWriter pciWriter;
+    /**
+     * PCI records are written off the main thread. The other stream writers flush from
+     * onLocationChanged (main looper) at 1-2 Hz, which is tolerable; adding a second write
+     * into the capture-completion path would inflate the very latency measurement that
+     * drives PCI pacing.
+     */
+    @Nullable private ExecutorService pciExecutor;
     @Nullable private File currentSurveyDir;
 
     private static final long CHECKPOINT_INTERVAL_MS = 30_000L;
@@ -443,12 +486,18 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             return;
         }
         
-        LocationRequest locationRequest = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000)
-                .setMinUpdateIntervalMillis(500)
+        // PCI intervals are metres, not tens of metres, so a 1 Hz fix can overshoot the
+        // trigger point badly at speed. Ask for 2 Hz. Most GNSS chipsets still fix at 1 Hz and
+        // the fused provider interpolates the rest, but the trigger latency halves either way.
+        long intervalMs    = pciMode ? 500L : 1000L;
+        long minIntervalMs = pciMode ? 250L : 500L;
+        LocationRequest locationRequest =
+                new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
+                .setMinUpdateIntervalMillis(minIntervalMs)
                 .build();
-        
+
         fusedLocationClient.requestLocationUpdates(locationRequest, locationCallback, Looper.getMainLooper());
-        Log.d(TAG, "Location updates started");
+        Log.d(TAG, "Location updates started (interval=" + intervalMs + "ms, pciMode=" + pciMode + ")");
     }
     
     /**
@@ -525,6 +574,28 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         // Load capture interval from settings
         SharedPreferences surveyPrefs = context.getSharedPreferences(PREFS_SURVEY_SETTINGS, Context.MODE_PRIVATE);
         this.captureIntervalMeters = surveyPrefs.getFloat(KEY_CAPTURE_INTERVAL, DEFAULT_CAPTURE_INTERVAL);
+
+        // PCI capture mode - separate interval, own counters, mount metadata.
+        this.pciMode = surveyPrefs.getBoolean(SettingsActivity.KEY_PCI_MODE, false);
+        this.pciIntervalMeters = surveyPrefs.getFloat(
+                SettingsActivity.KEY_PCI_CAPTURE_INTERVAL,
+                SettingsActivity.DEFAULT_PCI_CAPTURE_INTERVAL);
+        this.pciMountHeightM = surveyPrefs.getFloat(
+                SettingsActivity.KEY_PCI_MOUNT_HEIGHT_M,
+                SettingsActivity.DEFAULT_PCI_MOUNT_HEIGHT_M);
+        this.pciEffectiveIntervalMeters = pciIntervalMeters;
+        this.pciCaptureLatencyMs = 0.0;
+        this.pciRecordsWritten = 0;
+        this.pciSkippedTriggers = 0;
+        this.pciImageResolution = null;
+        this.pciJpegQuality = 0;
+        this.mountPitchValid = false;
+        this.mountPitchDeg = 0f;
+        this.mountRollDeg = 0f;
+        this.gravitySumX = this.gravitySumY = this.gravitySumZ = 0;
+        this.gravitySampleCount = 0;
+        // Sample gravity for ~2 s to derive the mount angle; only accepted while stationary.
+        this.mountPitchSampleUntilMs = pciMode ? System.currentTimeMillis() + 2000L : 0L;
         this.iriIntervalMeters = snapIriIntervalMeters(
                 surveyPrefs.getFloat(KEY_IRI_INTERVAL_METERS, DEFAULT_IRI_INTERVAL_METERS));
         
@@ -594,6 +665,10 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             iriWriter = new IriStreamWriter(currentSurveyDir);
             gpsWriter = new GpsStreamWriter(currentSurveyDir);
             detectionWriter = new DetectionStreamWriter(currentSurveyDir);
+            if (pciMode) {
+                pciWriter = new PciStreamWriter(currentSurveyDir);
+                pciExecutor = Executors.newSingleThreadExecutor();
+            }
             sessionWriter = new SurveySessionWriter(currentSurveyDir);
             sessionWriter.writeInitialSession(buildSessionSnapshot());
             startCheckpointTimer();
@@ -605,6 +680,11 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             iriWriter = null;
             gpsWriter = null;
             detectionWriter = null;
+            pciWriter = null;
+            if (pciExecutor != null) {
+                pciExecutor.shutdownNow();
+                pciExecutor = null;
+            }
             sessionWriter = null;
         }
 
@@ -656,11 +736,198 @@ public class SurveyManager implements SensorEventListener, LocationListener {
      * @param capturedLocation The location where the image was successfully captured
      */
     public void confirmImageCaptureSuccess(Location capturedLocation) {
+        confirmImageCaptureSuccess(capturedLocation, null, Float.NaN, null, 0L);
+    }
+
+    /**
+     * PCI-aware capture confirmation. Also emits the {@code pci.jsonl} record and feeds the
+     * measured shutter latency back into the adaptive interval.
+     *
+     * <p>{@code distanceFromLastM} is computed here, on the line before
+     * {@code lastCaptureLocation} is reassigned - the only race-free point, since that field
+     * advances only on success. The value is therefore the true ground distance between
+     * consecutive <em>saved</em> images, so a widened or skipped interval is recorded
+     * honestly rather than assumed to be the configured spacing.
+     *
+     * @param filename          name of the JPEG just written, or null outside PCI mode
+     * @param headingDeg        true-north bearing at capture time, or NaN
+     * @param captureLatencyMs  shutter-to-file latency for this capture, or 0 if not measured
+     */
+    public void confirmImageCaptureSuccess(@Nullable Location capturedLocation,
+                                           @Nullable String filename,
+                                           float headingDeg,
+                                           @Nullable String headingSource,
+                                           long captureLatencyMs) {
+        float distanceFromLastM = 0f;
+        if (capturedLocation != null && lastCaptureLocation != null) {
+            distanceFromLastM = lastCaptureLocation.distanceTo(capturedLocation);
+        }
         if (capturedLocation != null) {
             lastCaptureLocation = capturedLocation;
         }
         imagesCaptured++;
         Log.d(TAG, "Image capture confirmed - lastCaptureLocation updated, total: " + imagesCaptured);
+
+        if (!pciMode) return;
+
+        if (captureLatencyMs > 0) {
+            noteCaptureLatency(captureLatencyMs);
+        }
+        final PciStreamWriter writer = pciWriter;
+        final ExecutorService exec = pciExecutor;
+        if (writer == null || exec == null || exec.isShutdown()
+                || capturedLocation == null || filename == null) {
+            return;
+        }
+        pciRecordsWritten++;
+        final int seq = pciRecordsWritten;
+        final float dist = distanceFromLastM;
+        final double lat = capturedLocation.getLatitude();
+        final double lng = capturedLocation.getLongitude();
+        final float acc = capturedLocation.getAccuracy();
+        final float spd = currentSpeed;
+        final long ts = capturedLocation.getTime();
+        try {
+            exec.execute(() -> {
+                try {
+                    writer.writeRecord(seq, filename, ts, lat, lng, acc,
+                            headingDeg, headingSource, spd, dist);
+                } catch (IOException e) {
+                    Log.e(TAG, "pci.jsonl write failed for " + filename, e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // Survey is stopping. Roll the counter back so it keeps matching pci.jsonl.
+            pciRecordsWritten--;
+            Log.w(TAG, "PCI writer shutting down, dropped record for " + filename);
+        }
+    }
+
+    // ==================== PCI pacing ====================
+
+    /**
+     * Feed the measured shutter latency in and recompute the spacing that is actually
+     * achievable. Captures are serial, so two successive images cannot be closer together
+     * than {@code speed x latency}; below that the configured interval is unattainable and we
+     * widen rather than drop triggers, keeping image spacing uniform.
+     */
+    private void noteCaptureLatency(long latencyMs) {
+        pciCaptureLatencyMs = (pciCaptureLatencyMs <= 0)
+                ? latencyMs
+                : 0.7 * pciCaptureLatencyMs + 0.3 * latencyMs;
+        recomputeEffectivePciInterval();
+    }
+
+    private void recomputeEffectivePciInterval() {
+        if (pciCaptureLatencyMs <= 0) {
+            pciEffectiveIntervalMeters = pciIntervalMeters;
+            return;
+        }
+        float speedMps = currentSpeed / 3.6f;
+        float achievable = (float) (speedMps * (pciCaptureLatencyMs / 1000.0) * PCI_PACE_SAFETY);
+        pciEffectiveIntervalMeters = Math.max(pciIntervalMeters, achievable);
+    }
+
+    /** Spacing currently in force: the configured interval, or wider when the camera can't keep up. */
+    public float getEffectiveCaptureIntervalMeters() {
+        return pciMode ? pciEffectiveIntervalMeters : captureIntervalMeters;
+    }
+
+    /**
+     * Highest speed (km/h) at which the configured PCI interval is still attainable.
+     * Returns NaN before the first capture latency has been measured.
+     */
+    public float getSustainablePciSpeedKmh() {
+        if (pciCaptureLatencyMs <= 0) return Float.NaN;
+        return (float) (3.6 * pciIntervalMeters / (pciCaptureLatencyMs / 1000.0 * PCI_PACE_SAFETY));
+    }
+
+    /**
+     * Average the low-pass gravity vector over a short window at survey start to derive how
+     * the phone is mounted. Only valid while stationary - under way the accelerometer reports
+     * vehicle acceleration too, and there is no way to separate it from tilt. If the window
+     * elapses while moving we publish nothing rather than a wrong angle.
+     *
+     * <p>Android reports specific force, so at rest {@code g/|g|} is the device-frame "up"
+     * vector. The back camera looks along -Z, so downward tilt of the optical axis below
+     * horizontal is {@code asin(u_z)}: flat on its back gives +90 (aimed at the ground),
+     * upright in portrait gives 0 (aimed at the horizon).
+     */
+    private void sampleMountOrientation() {
+        if (System.currentTimeMillis() < mountPitchSampleUntilMs) {
+            if (currentSpeed >= 2.0f) {
+                // Moving - the reading is contaminated. Abandon rather than guess.
+                mountPitchSampleUntilMs = 0L;
+                Log.w(TAG, "Mount orientation skipped - vehicle moving at survey start");
+                return;
+            }
+            gravitySumX += gravityValues[0];
+            gravitySumY += gravityValues[1];
+            gravitySumZ += gravityValues[2];
+            gravitySampleCount++;
+            return;
+        }
+
+        mountPitchSampleUntilMs = 0L;   // one-shot, whatever the outcome
+        if (gravitySampleCount <= 20) {
+            Log.w(TAG, "Mount orientation skipped - only " + gravitySampleCount + " samples");
+            return;
+        }
+        double gx = gravitySumX / gravitySampleCount;
+        double gy = gravitySumY / gravitySampleCount;
+        double gz = gravitySumZ / gravitySampleCount;
+        double mag = Math.sqrt(gx * gx + gy * gy + gz * gz);
+        if (mag <= 1.0) {
+            Log.w(TAG, "Mount orientation skipped - implausible gravity magnitude " + mag);
+            return;
+        }
+        double uz = Math.max(-1.0, Math.min(1.0, gz / mag));
+        mountPitchDeg = (float) Math.toDegrees(Math.asin(uz));
+        mountRollDeg = (float) Math.toDegrees(Math.atan2(gx, Math.sqrt(gy * gy + gz * gz)));
+        mountPitchValid = true;
+        Log.i(TAG, String.format(Locale.US,
+                "Mount orientation: pitch=%.1f deg (down-positive), roll=%.1f deg, n=%d",
+                mountPitchDeg, mountRollDeg, gravitySampleCount));
+    }
+
+    /** Recorded when a distance trigger fired but a capture was already in flight. */
+    public void notePciSkippedTrigger() {
+        pciSkippedTriggers++;
+    }
+
+    public boolean isPciMode() { return pciMode; }
+    public float getPciIntervalMeters() { return pciIntervalMeters; }
+    public int getPciRecordsWritten() { return pciRecordsWritten; }
+    public int getPciSkippedTriggers() { return pciSkippedTriggers; }
+
+    /** Called once the camera has bound, so the still format reaches the survey metadata. */
+    public void setPciCameraInfo(@Nullable String imageResolution, int jpegQuality) {
+        this.pciImageResolution = imageResolution;
+        this.pciJpegQuality = jpegQuality;
+    }
+
+    /**
+     * True-north heading for the current fix, or NaN when unavailable.
+     *
+     * <p>GPS course-over-ground only: inside a vehicle the magnetometer sits in a steel shell
+     * next to speaker magnets and a frequently magnetic phone mount, so a fused compass adds
+     * an unverifiable error source. Below the speed gate no heading is claimed at all.
+     */
+    public float getHeadingDegrees() {
+        Location l = lastLocation;
+        if (l != null && l.hasBearing() && l.getSpeed() >= 2.0f) {   // getSpeed() is m/s
+            return (l.getBearing() % 360f + 360f) % 360f;
+        }
+        return Float.NaN;
+    }
+
+    /**
+     * Provenance for a heading value: {@code "gps"} or {@code "none"}. Takes the value rather
+     * than re-reading {@code lastLocation}, so the pair cannot disagree if a fix arrives
+     * between the two calls.
+     */
+    public static String headingSourceFor(float headingDeg) {
+        return Float.isNaN(headingDeg) ? "none" : "gps";
     }
 
     /**
@@ -1283,7 +1550,11 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         gravityValues[0] = alpha * gravityValues[0] + (1 - alpha) * calibratedValues[0];
         gravityValues[1] = alpha * gravityValues[1] + (1 - alpha) * calibratedValues[1];
         gravityValues[2] = alpha * gravityValues[2] + (1 - alpha) * calibratedValues[2];
-        
+
+        if (mountPitchSampleUntilMs > 0) {
+            sampleMountOrientation();
+        }
+
         // Calculate linear acceleration
         linearAcceleration[0] = calibratedValues[0] - gravityValues[0];
         linearAcceleration[1] = calibratedValues[1] - gravityValues[1];
@@ -1505,14 +1776,21 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         }
         
         float distanceSinceLastCapture = lastCaptureLocation.distanceTo(location);
-        
-        if (distanceSinceLastCapture >= captureIntervalMeters) {
+        // In PCI mode this is the adaptive interval, which widens when the shutter cannot
+        // keep up at the current speed. Outside PCI mode it is the plain configured value.
+        if (pciMode) {
+            recomputeEffectivePciInterval();
+        }
+        float threshold = pciMode ? pciEffectiveIntervalMeters : captureIntervalMeters;
+
+        if (distanceSinceLastCapture >= threshold) {
             // Distance threshold met - trigger image capture
             // Note: lastCaptureLocation will be updated via confirmImageCaptureSuccess()
             // when the fragment confirms the image was actually saved
             triggerImageCapture(location);
-            Log.d(TAG, String.format("Image capture triggered at %.2fm distance (interval: %.0fm)", 
-                distanceSinceLastCapture, captureIntervalMeters));
+            Log.d(TAG, String.format(Locale.US,
+                "Image capture triggered at %.2fm distance (interval: %.1fm)",
+                distanceSinceLastCapture, threshold));
         }
     }
 
@@ -1691,6 +1969,21 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         snapshot.imagesCaptured = imagesCaptured;
         snapshot.lastLatitude = currentLatitude;
         snapshot.lastLongitude = currentLongitude;
+        // PCI fields. pciRecordsWritten is tracked here rather than read off pciWriter so the
+        // snapshot stays valid after the writer has been closed (markInterrupted runs first,
+        // but stopSurvey ordering should not be load-bearing).
+        snapshot.pciMode = pciMode;
+        if (pciMode) {
+            snapshot.pciCaptureIntervalMeters = pciIntervalMeters;
+            snapshot.pciRecordsWritten = pciRecordsWritten;
+            snapshot.pciSkippedTriggers = pciSkippedTriggers;
+            snapshot.mountHeightM = pciMountHeightM;
+            snapshot.mountPitchValid = mountPitchValid;
+            snapshot.mountPitchDeg = mountPitchDeg;
+            snapshot.mountRollDeg = mountRollDeg;
+            snapshot.imageResolution = pciImageResolution;
+            snapshot.jpegQuality = pciJpegQuality;
+        }
         return snapshot;
     }
 
@@ -1763,6 +2056,24 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         if (detectionWriter != null) {
             detectionWriter.close();
             detectionWriter = null;
+        }
+        // Drain queued PCI records before closing the writer, or the tail of the survey is lost.
+        if (pciExecutor != null) {
+            pciExecutor.shutdown();
+            try {
+                if (!pciExecutor.awaitTermination(3, TimeUnit.SECONDS)) {
+                    Log.w(TAG, "PCI writer queue did not drain in 3s");
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            pciExecutor = null;
+        }
+        if (pciWriter != null) {
+            Log.d(TAG, "PCI stream writer closed: "
+                    + pciWriter.getRecordsWritten() + " records");
+            pciWriter.close();
+            pciWriter = null;
         }
         sessionWriter = null;
         currentSurveyDir = null;

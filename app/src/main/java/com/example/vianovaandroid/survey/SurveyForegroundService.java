@@ -22,11 +22,14 @@ import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.camera.core.Camera;
 import androidx.camera.core.CameraSelector;
 import androidx.camera.core.ImageAnalysis;
 import androidx.camera.core.ImageCapture;
 import androidx.camera.core.ImageProxy;
 import androidx.camera.core.Preview;
+import androidx.camera.core.ResolutionInfo;
+import androidx.camera.core.resolutionselector.AspectRatioStrategy;
 import androidx.camera.core.resolutionselector.ResolutionSelector;
 import androidx.camera.core.resolutionselector.ResolutionStrategy;
 import androidx.camera.lifecycle.ProcessCameraProvider;
@@ -53,6 +56,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 
 import android.graphics.Bitmap;
 import android.util.Size;
+import android.view.Surface;
 
 import java.io.File;
 import java.util.Collections;
@@ -91,6 +95,8 @@ public class SurveyForegroundService extends LifecycleService {
     public static final String EXTRA_VIDEO_QUALITY = "videoQuality"; // "FHD"|"HD"|"SD"
     public static final String EXTRA_DETECTION_ENABLED = "detectionEnabled";
     public static final String EXTRA_MIN_CONFIDENCE = "minConfidence";
+    public static final String EXTRA_PCI_MODE = "pciMode";
+    public static final String EXTRA_PCI_MAX_RESOLUTION = "pciMaxResolution";
 
     private static final String CHANNEL_RECORDING = "survey_recording";
     private static final String CHANNEL_STORAGE   = "survey_storage_alerts";
@@ -114,6 +120,24 @@ public class SurveyForegroundService extends LifecycleService {
     private ImageCapture imageCapture;
     @Nullable private VideoCapture<Recorder> videoCapture;
     @Nullable private ImageAnalysis imageAnalysis;
+    /** Handle from the last successful bind. Needed for Camera2 interop / 3A control. */
+    @Nullable private Camera camera;
+
+    // ==================== PCI capture mode ====================
+    /**
+     * PCI mode binds only Preview + ImageCapture at maximum still quality. Video and
+     * detection are refused so the JPEG reaches the backend segmentation model as the
+     * unmodified full-resolution sensor output - the detection path re-encodes at q85
+     * and burns boxes into the pixels, and VideoCapture forces surface-combination
+     * downgrades of the still stream on many devices.
+     */
+    private boolean pciMode = false;
+    private boolean pciMaxResolution = false;
+    /** Target still size when {@link #pciMaxResolution} is off; matches the model's training data. */
+    private static final Size PCI_TARGET_RESOLUTION = new Size(3200, 2400);
+    private static final int PCI_JPEG_QUALITY = 95;
+    /** Actual bound still resolution, resolved after bind. Null until then. */
+    @Nullable private volatile Size pciResolution;
 
     // ==================== Detection state ====================
     @Nullable private YoloDetector yoloDetector;
@@ -202,6 +226,8 @@ public class SurveyForegroundService extends LifecycleService {
     public void setDetectionListener(@Nullable DetectionListener l) { this.detectionListener = l; }
 
     @Nullable public Preview getPreview() { return preview; }
+    /** Handle from the last successful bind; exposes CameraControl/CameraInfo to callers. */
+    @Nullable public Camera getCamera() { return camera; }
     @Nullable public ImageCapture getImageCapture() { return imageCapture; }
     public boolean isVideoSupported() { return videoCapture != null && !videoUnsupported; }
     public boolean isRecording() { return activeRecording != null; }
@@ -319,6 +345,18 @@ public class SurveyForegroundService extends LifecycleService {
             String quality       = intent.getStringExtra(EXTRA_VIDEO_QUALITY);
             detectionRequested  = intent.getBooleanExtra(EXTRA_DETECTION_ENABLED, false);
             detectionMinConfidence = intent.getFloatExtra(EXTRA_MIN_CONFIDENCE, 0.5f);
+            pciMode             = intent.getBooleanExtra(EXTRA_PCI_MODE, false);
+            pciMaxResolution    = intent.getBooleanExtra(EXTRA_PCI_MAX_RESOLUTION, false);
+
+            if (pciMode) {
+                // Belt and braces: the fragment already clears these, but a stale extra
+                // must never be allowed to attach video or detection to a PCI session.
+                if (videoEnabled || detectionRequested) {
+                    Log.w(TAG, "PCI mode - forcing video and detection off");
+                }
+                videoEnabled = false;
+                detectionRequested = false;
+            }
 
             // Lazy-init the YOLO detector off the main thread so service start stays fast.
             if (detectionRequested) {
@@ -416,6 +454,10 @@ public class SurveyForegroundService extends LifecycleService {
     }
 
     private void buildAndBindUseCases(boolean videoEnabled, @Nullable String qualityPref) {
+        if (pciMode) {
+            bindPciUseCases();
+            return;
+        }
         preview = new Preview.Builder().build();
         imageCapture = new ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
@@ -467,7 +509,7 @@ public class SurveyForegroundService extends LifecycleService {
             videoCapture = null;
             try {
                 cameraProvider.unbindAll();
-                cameraProvider.bindToLifecycle(this, selector, preview, imageCapture);
+                camera = cameraProvider.bindToLifecycle(this, selector, preview, imageCapture);
             } catch (Exception e2) {
                 Log.e(TAG, "Image-only fallback bind also failed", e2);
             }
@@ -477,6 +519,66 @@ public class SurveyForegroundService extends LifecycleService {
             }
         }
     }
+
+    /**
+     * PCI bind: Preview + ImageCapture only, at maximum still quality.
+     *
+     * <p>Deliberately bypasses {@link #tryBindWithFallback} - a two-use-case combination is
+     * guaranteed by every camera hardware level, so there is nothing to degrade to, and any
+     * additional use case would cost still resolution.
+     *
+     * <p>Target rotation is pinned to landscape: the phone sits portrait in a windshield
+     * mount, but the analysis model expects landscape frames.
+     */
+    private void bindPciUseCases() {
+        preview = new Preview.Builder().build();
+
+        ResolutionSelector.Builder rsBuilder = new ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY);
+        if (pciMaxResolution) {
+            rsBuilder.setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY);
+        } else {
+            // Pin near the model's training resolution. HIGHEST_AVAILABLE on a 108/200 MP
+            // sensor would bind a stream with multi-second shutter latency and 30 MB files,
+            // which collapses the achievable capture interval.
+            rsBuilder.setResolutionStrategy(new ResolutionStrategy(
+                    PCI_TARGET_RESOLUTION,
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER));
+        }
+
+        imageCapture = new ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setJpegQuality(PCI_JPEG_QUALITY)
+                .setResolutionSelector(rsBuilder.build())
+                .setTargetRotation(Surface.ROTATION_90)
+                .build();
+
+        videoCapture = null;
+        imageAnalysis = null;
+        videoUnsupported = true;   // no video is bound in this mode
+
+        try {
+            cameraProvider.unbindAll();
+            camera = cameraProvider.bindToLifecycle(
+                    this, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture);
+            // getResolutionInfo() is only populated once the use case is attached.
+            ResolutionInfo info = imageCapture.getResolutionInfo();
+            pciResolution = (info != null) ? info.getResolution() : null;
+            Log.i(TAG, "PCI bind OK - still resolution=" + pciResolution
+                    + " quality=" + PCI_JPEG_QUALITY
+                    + " maxResPref=" + pciMaxResolution);
+        } catch (Exception e) {
+            Log.e(TAG, "PCI bind failed", e);
+            if (stateListener != null) {
+                stateListener.onVideoUnsupported("Camera could not start in PCI mode");
+            }
+        }
+    }
+
+    /** Actual bound still resolution in PCI mode, or null if not bound / not in PCI mode. */
+    @Nullable public Size getPciResolution() { return pciResolution; }
+
+    public int getPciJpegQuality() { return PCI_JPEG_QUALITY; }
 
     private Quality parseQuality(@Nullable String pref) {
         if ("HD".equals(pref)) return Quality.HD;
@@ -502,7 +604,7 @@ public class SurveyForegroundService extends LifecycleService {
         // Tier 1: try all four.
         if (videoCapture != null && imageAnalysis != null) {
             try {
-                cameraProvider.bindToLifecycle(this, selector,
+                camera = cameraProvider.bindToLifecycle(this, selector,
                         preview, imageCapture, videoCapture, imageAnalysis);
                 detectionAvailable = true;
                 Log.i(TAG, "Bound 4 use cases: Preview + ImageCapture + VideoCapture + ImageAnalysis");
@@ -516,7 +618,7 @@ public class SurveyForegroundService extends LifecycleService {
         // Tier 2: Preview + ImageCapture + VideoCapture (no live detection).
         if (videoCapture != null) {
             try {
-                cameraProvider.bindToLifecycle(this, selector,
+                camera = cameraProvider.bindToLifecycle(this, selector,
                         preview, imageCapture, videoCapture);
                 detectionAvailable = false;
                 if (imageAnalysis != null) {
@@ -542,7 +644,7 @@ public class SurveyForegroundService extends LifecycleService {
         // detection requested).
         if (imageAnalysis != null) {
             try {
-                cameraProvider.bindToLifecycle(this, selector,
+                camera = cameraProvider.bindToLifecycle(this, selector,
                         preview, imageCapture, imageAnalysis);
                 videoUnsupported = true;
                 videoCapture = null;
@@ -560,7 +662,7 @@ public class SurveyForegroundService extends LifecycleService {
         }
 
         // Tier 4: minimal Preview + ImageCapture.
-        cameraProvider.bindToLifecycle(this, selector, preview, imageCapture);
+        camera = cameraProvider.bindToLifecycle(this, selector, preview, imageCapture);
         videoUnsupported = (videoCapture != null);
         videoCapture = null;
         if (imageAnalysis != null) {
@@ -1027,6 +1129,26 @@ public class SurveyForegroundService extends LifecycleService {
                                 @NonNull String videoQuality,
                                 boolean detectionEnabled,
                                 float minConfidence) {
+        startFor(ctx, surveyId, surveyName, videoEnabled, audioEnabled, videoQuality,
+                detectionEnabled, minConfidence, /*pciMode=*/ false, /*pciMaxResolution=*/ false);
+    }
+
+    /**
+     * Start the foreground service, optionally in PCI capture mode.
+     *
+     * <p>In PCI mode the service ignores {@code videoEnabled} and {@code detectionEnabled} and
+     * binds only Preview + ImageCapture at maximum still quality.
+     */
+    public static void startFor(@NonNull Context ctx,
+                                @NonNull String surveyId,
+                                @NonNull String surveyName,
+                                boolean videoEnabled,
+                                boolean audioEnabled,
+                                @NonNull String videoQuality,
+                                boolean detectionEnabled,
+                                float minConfidence,
+                                boolean pciMode,
+                                boolean pciMaxResolution) {
         Intent i = new Intent(ctx, SurveyForegroundService.class);
         i.setAction(ACTION_START);
         i.putExtra(EXTRA_SURVEY_ID, surveyId);
@@ -1036,6 +1158,8 @@ public class SurveyForegroundService extends LifecycleService {
         i.putExtra(EXTRA_VIDEO_QUALITY, videoQuality);
         i.putExtra(EXTRA_DETECTION_ENABLED, detectionEnabled);
         i.putExtra(EXTRA_MIN_CONFIDENCE, minConfidence);
+        i.putExtra(EXTRA_PCI_MODE, pciMode);
+        i.putExtra(EXTRA_PCI_MAX_RESOLUTION, pciMaxResolution);
         ContextCompat.startForegroundService(ctx, i);
     }
 }

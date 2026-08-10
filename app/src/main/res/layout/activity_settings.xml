@@ -298,6 +298,159 @@
 
             </com.google.android.material.card.MaterialCardView>
 
+            <!-- PCI Capture Mode Section -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="PCI Capture Mode"
+                android:textSize="18sp"
+                android:textStyle="bold"
+                android:textColor="@color/purple_500"
+                android:layout_marginBottom="16dp" />
+
+            <com.google.android.material.card.MaterialCardView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                app:cardCornerRadius="12dp"
+                app:cardElevation="2dp"
+                android:layout_marginBottom="24dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="16dp">
+
+                    <com.google.android.material.switchmaterial.SwitchMaterial
+                        android:id="@+id/switchPciMode"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="PCI Capture Mode"
+                        android:textSize="16sp"
+                        android:checked="false" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Captures high-resolution pavement stills for PCI scoring. Video recording and sign detection are disabled while this mode is on. IRI recording is unaffected."
+                        android:textSize="12sp"
+                        android:textColor="@android:color/darker_gray"
+                        android:layout_marginTop="4dp" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:background="@color/divider"
+                        android:layout_marginTop="16dp"
+                        android:layout_marginBottom="16dp" />
+
+                    <TextView
+                        android:id="@+id/labelPciInterval"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="PCI Capture Interval (meters)"
+                        android:textSize="14sp"
+                        android:textColor="@android:color/darker_gray" />
+
+                    <TextView
+                        android:id="@+id/textPciIntervalValue"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="3.0 m"
+                        android:textSize="24sp"
+                        android:textStyle="bold"
+                        android:textColor="@color/purple_500"
+                        android:layout_marginTop="4dp" />
+
+                    <com.google.android.material.slider.Slider
+                        android:id="@+id/sliderPciInterval"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:valueFrom="1.0"
+                        android:valueTo="10.0"
+                        android:stepSize="0.5"
+                        android:value="3.0"
+                        app:trackColorActive="@color/purple_500"
+                        app:thumbColor="@color/purple_500"
+                        android:layout_marginTop="8dp" />
+
+                    <TextView
+                        android:id="@+id/pciIntervalHelp"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Tight intervals need slow driving. If the camera cannot keep up, spacing is widened automatically and shown on the survey screen. Roughly 4-6 MB per image (1 km at 3 m is about 1.5-2 GB)."
+                        android:textSize="12sp"
+                        android:textColor="@android:color/darker_gray"
+                        android:layout_marginTop="8dp" />
+
+                    <TextView
+                        android:id="@+id/labelPciMountHeight"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Camera Mount Height (meters)"
+                        android:textSize="14sp"
+                        android:textColor="@android:color/darker_gray"
+                        android:layout_marginTop="16dp" />
+
+                    <TextView
+                        android:id="@+id/textPciMountHeightValue"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="1.40 m"
+                        android:textSize="24sp"
+                        android:textStyle="bold"
+                        android:textColor="@color/purple_500"
+                        android:layout_marginTop="4dp" />
+
+                    <com.google.android.material.slider.Slider
+                        android:id="@+id/sliderPciMountHeight"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:valueFrom="0.8"
+                        android:valueTo="2.5"
+                        android:stepSize="0.05"
+                        android:value="1.4"
+                        app:trackColorActive="@color/purple_500"
+                        app:thumbColor="@color/purple_500"
+                        android:layout_marginTop="8dp" />
+
+                    <TextView
+                        android:id="@+id/pciMountHeightHelp"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Height of the camera lens above the road surface. Recorded with the survey so the backend can scale its ground-plane calibration."
+                        android:textSize="12sp"
+                        android:textColor="@android:color/darker_gray"
+                        android:layout_marginTop="8dp" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:background="@color/divider"
+                        android:layout_marginTop="16dp"
+                        android:layout_marginBottom="16dp" />
+
+                    <com.google.android.material.switchmaterial.SwitchMaterial
+                        android:id="@+id/switchPciMaxResolution"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Use Maximum Camera Resolution"
+                        android:textSize="16sp"
+                        android:checked="false" />
+
+                    <TextView
+                        android:id="@+id/pciMaxResolutionHelp"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Off (recommended): targets about 3200x2400, matching the analysis model. On: uses the sensor's largest still size - much slower per shot and far larger files on high-megapixel phones."
+                        android:textSize="12sp"
+                        android:textColor="@android:color/darker_gray"
+                        android:layout_marginTop="4dp" />
+
+                </LinearLayout>
+
+            </com.google.android.material.card.MaterialCardView>
+
             <!-- Video Recording Settings Section -->
             <TextView
                 android:layout_width="wrap_content"

@@ -62,6 +62,7 @@ public final class SurveyRecoveryManager {
         if (session.intervalCount > 0) return true;
         if (session.iriReadingCount > 0) return true;
         if (session.imagesCaptured > 0) return true;
+        if (session.pciRecordsWritten > 0) return true;
 
         if (session.intervalCount <= 0) {
             int intervalLines = SurveyJsonlMerger.countJsonlLines(
@@ -72,6 +73,13 @@ public final class SurveyRecoveryManager {
             int iriLines = SurveyJsonlMerger.countJsonlLines(
                     new File(surveyDir, IriStreamWriter.FILE_NAME));
             if (iriLines > 0) return true;
+        }
+
+        // Covers the pathological case where the JPEGs were deleted but the log survived.
+        if (session.pciRecordsWritten <= 0) {
+            int pciLines = SurveyJsonlMerger.countJsonlLines(
+                    new File(surveyDir, PciStreamWriter.FILE_NAME));
+            if (pciLines > 0) return true;
         }
 
         File imagesDir = new File(surveyDir, "images");

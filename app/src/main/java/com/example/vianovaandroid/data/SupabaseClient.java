@@ -6,6 +6,7 @@ import android.content.Context;
 import android.os.Looper;
 import android.util.Log;
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 // OkHttp imports
 import okhttp3.Call;
@@ -24,10 +25,13 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 // Java imports
+import java.io.BufferedReader;
+import java.io.FileReader;
 import java.io.IOException;
 import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1221,24 +1225,69 @@ public class SupabaseClient {
 
     // Image Upload Methods
 
+    /**
+     * Set to true once the {@code compass_heading} and {@code metadata} columns exist on the
+     * {@code survey_images} table. Until then those fields are omitted: PostgREST rejects an
+     * insert naming an unknown column with HTTP 400, and the per-image error handling below
+     * swallows failures and continues, so a premature flip would silently drop every row.
+     */
+    private static final boolean SURVEY_IMAGES_HAS_PCI_COLUMNS = false;
+
     public void uploadSurveyImages(String surveyId, int surveyDbId, File imagesDir, SupabaseCallback callback) {
         if (imagesDir == null || !imagesDir.exists() || !imagesDir.isDirectory()) {
             callback.onSuccess(new JSONObject()); // No images to upload
             return;
         }
 
-        File[] files = imagesDir.listFiles((dir, name) -> name.toLowerCase().endsWith(".jpg"));
+        // Match what ImageZipWorker exports rather than .jpg alone.
+        File[] files = imagesDir.listFiles((dir, name) -> {
+            String lower = name.toLowerCase(Locale.US);
+            return lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png");
+        });
         if (files == null || files.length == 0) {
             callback.onSuccess(new JSONObject()); // No images to upload
             return;
         }
 
-        Log.d(TAG, "Found " + files.length + " images to upload for survey " + surveyId);
+        // pci.jsonl carries the authoritative per-image fix, heading and spacing. Where a
+        // record exists it beats parsing coordinates back out of the filename.
+        Map<String, JSONObject> pciRecords = loadPciRecords(imagesDir.getParentFile());
+
+        Log.d(TAG, "Found " + files.length + " images to upload for survey " + surveyId
+                + " (" + pciRecords.size() + " PCI records)");
         JSONArray uploadedImagesArray = new JSONArray();
-        uploadNextImage(files, 0, surveyId, surveyDbId, uploadedImagesArray, callback);
+        uploadNextImage(files, 0, surveyId, surveyDbId, uploadedImagesArray, pciRecords, callback);
     }
 
-    private void uploadNextImage(File[] files, int index, String surveyId, int surveyDbId, JSONArray uploadedImagesArray, SupabaseCallback callback) {
+    /** Read {@code pci.jsonl} into a filename-keyed map. Empty when absent or unreadable. */
+    private Map<String, JSONObject> loadPciRecords(@Nullable File surveyDir) {
+        Map<String, JSONObject> records = new HashMap<>();
+        if (surveyDir == null) return records;
+        File pciFile = new File(surveyDir, "pci.jsonl");
+        if (!pciFile.exists()) return records;
+        try (BufferedReader reader = new BufferedReader(new FileReader(pciFile))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty()) continue;
+                try {
+                    JSONObject obj = new JSONObject(line);
+                    String filename = obj.optString("filename", null);
+                    if (filename != null) records.put(filename, obj);
+                } catch (JSONException ignored) {
+                    // A crash can leave a partial trailing line; skip it.
+                }
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "Could not read pci.jsonl", e);
+        }
+        return records;
+    }
+
+    private void uploadNextImage(File[] files, int index, String surveyId, int surveyDbId,
+                                 JSONArray uploadedImagesArray,
+                                 Map<String, JSONObject> pciRecords,
+                                 SupabaseCallback callback) {
         if (index >= files.length) {
             // All images processed, update metadata
             updateSurveyMetaDataImages(surveyDbId, uploadedImagesArray, callback);
@@ -1254,30 +1303,45 @@ public class SupabaseClient {
                     try {
                         String publicUrl = result.getString("url");
 
-                        // Extract GPS from filename
-                    // Filename format: img_{timestamp}_{lat}_{lng}_{accuracy}.jpg
                     double lat = 0, lon = 0;
                     String capturedAt = null;
-                    try {
-                        String name = imageFile.getName();
-                        String[] parts = name.replace(".jpg", "").split("_");
-                        if (parts.length >= 4) {
-                            lat = Double.parseDouble(parts[2]);
-                            lon = Double.parseDouble(parts[3]);
+                    Float compassHeading = null;
+                    SimpleDateFormat isoFormat =
+                            new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+                    isoFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
+
+                    JSONObject pciRecord = pciRecords.get(imageFile.getName());
+                    if (pciRecord != null) {
+                        lat = pciRecord.optDouble("lat", 0);
+                        lon = pciRecord.optDouble("lng", 0);
+                        long ts = pciRecord.optLong("timestamp", 0);
+                        if (ts > 0) capturedAt = isoFormat.format(new Date(ts));
+                        if (pciRecord.has("headingDeg")) {
+                            compassHeading = (float) pciRecord.optDouble("headingDeg");
                         }
-                        if (parts.length >= 2) {
-                             long ts = Long.parseLong(parts[1]);
-                             SimpleDateFormat isoFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
-                             isoFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
-                             capturedAt = isoFormat.format(new Date(ts));
+                    } else {
+                        // Legacy / non-PCI images: recover GPS from the filename.
+                        // Format: img_{timestamp}_{lat}_{lng}_{accuracy}.jpg
+                        try {
+                            String name = imageFile.getName();
+                            String[] parts = name.replace(".jpg", "").split("_");
+                            if (parts.length >= 4) {
+                                lat = Double.parseDouble(parts[2]);
+                                lon = Double.parseDouble(parts[3]);
+                            }
+                            if (parts.length >= 2) {
+                                long ts = Long.parseLong(parts[1]);
+                                capturedAt = isoFormat.format(new Date(ts));
+                            }
+                        } catch (Exception e) {
+                            Log.e(TAG, "Error parsing filename GPS", e);
                         }
-                    } catch (Exception e) {
-                        Log.e(TAG, "Error parsing filename GPS", e);
                     }
 
                     // Create final copies for inner class access
                     final double finalLat = lat;
                     final double finalLon = lon;
+                    final Float finalHeading = compassHeading;
 
                     // Create image record for DB
                     JSONObject imageRecord = new JSONObject();
@@ -1289,7 +1353,25 @@ public class SupabaseClient {
                     if (capturedAt != null) {
                         imageRecord.put("captured_at", capturedAt);
                     }
-                    
+                    if (SURVEY_IMAGES_HAS_PCI_COLUMNS && pciRecord != null) {
+                        if (compassHeading != null) {
+                            imageRecord.put("compass_heading", compassHeading.floatValue());
+                        }
+                        JSONObject extra = new JSONObject();
+                        extra.put("seq", pciRecord.optInt("seq"));
+                        extra.put("accuracy", pciRecord.optDouble("accuracy"));
+                        extra.put("speedKmh", pciRecord.optDouble("speedKmh"));
+                        extra.put("distanceFromLastM", pciRecord.optDouble("distanceFromLastM"));
+                        extra.put("headingSource", pciRecord.optString("headingSource", "none"));
+                        imageRecord.put("metadata", extra);
+                    }
+
+                    // Tell the PCI backend the image has landed, with its heading.
+                    if (pciRecord != null) {
+                        notifyPciImageUpload(surveyDbId, imageFile.getName(), publicUrl,
+                                finalLat, finalLon, finalHeading);
+                    }
+
                     // Insert into survey_images table
                     insertSurveyImageRecord(imageRecord, new SupabaseCallback() {
                         @Override
@@ -1310,20 +1392,20 @@ public class SupabaseClient {
                             }
                             
                             // Process next image
-                            uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, callback);
+                            uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, pciRecords, callback);
                         }
 
                         @Override
                         public void onError(String message) {
                             Log.e(TAG, "Failed to insert image record: " + message);
                             // Continue to next image anyway
-                            uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, callback);
+                            uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, pciRecords, callback);
                         }
                     });
 
                 } catch (JSONException e) {
                     Log.e(TAG, "Error processing upload result", e);
-                    uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, callback);
+                    uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, pciRecords, callback);
                 }
             }
 
@@ -1331,9 +1413,38 @@ public class SupabaseClient {
             public void onError(String message) {
                 Log.e(TAG, "Failed to upload image " + imageFile.getName() + ": " + message);
                 // Continue to next image anyway
-                uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, callback);
+                uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, pciRecords, callback);
             }
         });
+    }
+
+    /**
+     * Tell the PaveAgent backend that a PCI image has landed in storage, passing the compass
+     * heading so it can be paired with the segmentation result.
+     *
+     * <p>Fire-and-forget: the Supabase row is the record of truth for the app, and the upload
+     * must not stall or fail because the analysis backend is unreachable.
+     */
+    private void notifyPciImageUpload(int surveyDbId, String filename, String storageUrl,
+                                      double lat, double lon, @Nullable Float compassHeading) {
+        try {
+            PaveAgentApiClient.getInstance(context).notifyImageUpload(
+                    surveyDbId, filename, storageUrl, lat, lon, compassHeading,
+                    new PaveAgentApiClient.ApiCallback<PaveAgentApiClient.NotifyUploadResponse>() {
+                        @Override
+                        public void onSuccess(PaveAgentApiClient.NotifyUploadResponse result) {
+                            Log.d(TAG, "notify-upload ok for " + filename
+                                    + " (backend count=" + result.imageCount + ")");
+                        }
+
+                        @Override
+                        public void onError(String message) {
+                            Log.w(TAG, "notify-upload failed for " + filename + ": " + message);
+                        }
+                    });
+        } catch (Exception e) {
+            Log.w(TAG, "notify-upload could not be sent for " + filename, e);
+        }
     }
 
     public void uploadImageToStorage(String surveyId, File imageFile, SupabaseCallback callback) {

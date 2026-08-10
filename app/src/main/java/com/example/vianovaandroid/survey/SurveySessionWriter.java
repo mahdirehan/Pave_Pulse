@@ -97,6 +97,17 @@ public class SurveySessionWriter {
             s.lastLatitude = json.optDouble("lastLatitude", 0);
             s.lastLongitude = json.optDouble("lastLongitude", 0);
             s.recoveryStatus = json.optString("recoveryStatus", null);
+            // All optional with defaults, so sessions written before PCI mode read fine.
+            s.pciMode = json.optBoolean("pciMode", false);
+            s.pciCaptureIntervalMeters = (float) json.optDouble("pciCaptureIntervalMeters", 0);
+            s.pciRecordsWritten = json.optInt("pciRecordsWritten", 0);
+            s.pciSkippedTriggers = json.optInt("pciSkippedTriggers", 0);
+            s.mountHeightM = (float) json.optDouble("mountHeightM", 0);
+            s.mountPitchValid = json.optBoolean("mountPitchValid", false);
+            s.mountPitchDeg = (float) json.optDouble("mountPitchDeg", 0);
+            s.mountRollDeg = (float) json.optDouble("mountRollDeg", 0);
+            s.imageResolution = json.optString("imageResolution", null);
+            s.jpegQuality = json.optInt("jpegQuality", 0);
             String startTimeStr = json.optString("startTime", null);
             if (startTimeStr != null) {
                 try {
@@ -135,6 +146,22 @@ public class SurveySessionWriter {
         json.put("lastLongitude", s.lastLongitude);
         if (s.recoveryStatus != null) {
             json.put("recoveryStatus", s.recoveryStatus);
+        }
+        if (s.pciMode) {
+            json.put("pciMode", true);
+            json.put("pciCaptureIntervalMeters", s.pciCaptureIntervalMeters);
+            json.put("pciRecordsWritten", s.pciRecordsWritten);
+            json.put("pciSkippedTriggers", s.pciSkippedTriggers);
+            json.put("mountHeightM", s.mountHeightM);
+            json.put("mountPitchValid", s.mountPitchValid);
+            if (s.mountPitchValid) {
+                json.put("mountPitchDeg", s.mountPitchDeg);
+                json.put("mountRollDeg", s.mountRollDeg);
+            }
+            if (s.imageResolution != null) {
+                json.put("imageResolution", s.imageResolution);
+            }
+            json.put("jpegQuality", s.jpegQuality);
         }
         return json;
     }
@@ -182,5 +209,20 @@ public class SurveySessionWriter {
         public int imagesCaptured;
         public double lastLatitude;
         public double lastLongitude;
+
+        // ==================== PCI capture mode ====================
+        // Only serialized when pciMode is true, so non-PCI session.json is unchanged.
+        public boolean pciMode;
+        /** PCI spacing is tracked separately - captureIntervalMeters also drives IRI segments. */
+        public float pciCaptureIntervalMeters;
+        public int pciRecordsWritten;
+        public int pciSkippedTriggers;
+        public float mountHeightM;
+        public float mountPitchDeg;
+        public float mountRollDeg;
+        /** False when the mount angle could not be measured (vehicle moving at survey start). */
+        public boolean mountPitchValid;
+        @Nullable public String imageResolution;
+        public int jpegQuality;
     }
 }

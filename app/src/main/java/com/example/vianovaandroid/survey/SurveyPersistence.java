@@ -1,6 +1,7 @@
 package com.example.vianovaandroid.survey;
 
 import android.content.Context;
+import android.os.Build;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -67,9 +68,12 @@ public final class SurveyPersistence {
         insertRoomRow(context, result, startTimeMs, endTime);
 
         JSONObject metadata = buildMetadataFromResult(context, result, isoFormat, startTimeMs, endTime, mode);
+        attachImageAndPciMetadata(surveyDir, metadata);
         writeJsonFile(new File(surveyDir, "metadata.json"), metadata, 4);
 
         JSONObject summary = buildSummaryFromResult(result, isoFormat, startTimeMs, endTime, mode);
+        summary.put("imagesCaptured", metadata.optInt("imagesCaptured", 0));
+        summary.put("pciMode", metadata.optBoolean("pciMode", false));
         writeJsonFile(new File(surveyDir, "summary.json"), summary, 2);
 
         consolidateDetectionsJsonl(surveyDir, null);
@@ -150,6 +154,7 @@ public final class SurveyPersistence {
             }
 
             attachVideoMetadataIfPresent(surveyDir, metadata);
+            attachImageAndPciMetadata(surveyDir, metadata);
             writeJsonFile(new File(surveyDir, "metadata.json"), metadata, 2);
 
             JSONObject summary = new JSONObject();
@@ -166,6 +171,8 @@ public final class SurveyPersistence {
             summary.put("dataPoints", session.dataPoints);
             summary.put("intervalCount", intervalCount);
             summary.put("hasVideo", metadata.optBoolean("hasVideo", false));
+            summary.put("imagesCaptured", metadata.optInt("imagesCaptured", 0));
+            summary.put("pciMode", metadata.optBoolean("pciMode", false));
             summary.put("recoveryStatus", RECOVERY_STATUS_RECOVERED);
             summary.put("recoveredAt", isoFormat.format(new Date(endTimeMs)));
             summary.put("uploadStatus", SurveyData.UPLOAD_STATUS_PENDING);
@@ -319,6 +326,67 @@ public final class SurveyPersistence {
         }
         summary.put("uploadStatus", SurveyData.UPLOAD_STATUS_PENDING);
         return summary;
+    }
+
+    // ==================== Image + PCI metadata ====================
+
+    /** Ground-truth image count: what is actually on disk, which is what the export ships. */
+    static int countImages(@NonNull File surveyDir) {
+        File imagesDir = new File(surveyDir, "images");
+        File[] files = imagesDir.listFiles((dir, name) -> {
+            String lower = name.toLowerCase(Locale.US);
+            return lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png");
+        });
+        return files != null ? files.length : 0;
+    }
+
+    /**
+     * Add the image count and, for PCI surveys, the PCI block to a metadata.json object.
+     *
+     * <p>Read back off {@code session.json} rather than threaded through
+     * {@link SurveyManager.SurveyResult}: that class has no image fields and a 16-argument
+     * constructor, and {@code stopSurvey()} checkpoints the session before the result is
+     * built, so the file is guaranteed current by the time this runs.
+     */
+    private static void attachImageAndPciMetadata(@NonNull File surveyDir,
+                                                  @NonNull JSONObject metadata) throws Exception {
+        metadata.put("imagesCaptured", countImages(surveyDir));
+
+        SurveySessionWriter.SessionSnapshot session = SurveySessionWriter.readSession(surveyDir);
+        if (session == null || !session.pciMode) return;
+
+        metadata.put("pciMode", true);
+        metadata.put("pciCaptureIntervalMeters", session.pciCaptureIntervalMeters);
+        metadata.put("pciSkippedTriggers", session.pciSkippedTriggers);
+
+        int pciCount = session.pciRecordsWritten;
+        File pciFile = new File(surveyDir, PciStreamWriter.FILE_NAME);
+        if (pciCount <= 0) {
+            pciCount = SurveyJsonlMerger.countJsonlLines(pciFile);
+        }
+        metadata.put("pciRecordCount", pciCount);
+        if (pciFile.exists()) {
+            metadata.put("pciFile", PciStreamWriter.FILE_NAME);
+        }
+
+        JSONObject mount = new JSONObject();
+        mount.put("heightM", session.mountHeightM);
+        mount.put("pitchDegValid", session.mountPitchValid);
+        if (session.mountPitchValid) {
+            mount.put("pitchDeg", session.mountPitchDeg);
+            mount.put("rollDeg", session.mountRollDeg);
+        }
+        metadata.put("mount", mount);
+
+        JSONObject camera = new JSONObject();
+        camera.put("deviceModel", Build.MANUFACTURER + " " + Build.MODEL);
+        if (session.imageResolution != null) {
+            camera.put("imageResolution", session.imageResolution);
+        }
+        camera.put("jpegQuality", session.jpegQuality);
+        camera.put("captureMode", "MAXIMIZE_QUALITY");
+        camera.put("targetRotation", "ROTATION_90");
+        metadata.put("camera", camera);
     }
 
     @NonNull

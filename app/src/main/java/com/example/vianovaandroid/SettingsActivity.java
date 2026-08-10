@@ -55,6 +55,14 @@ public class SettingsActivity extends AppCompatActivity {
     // Image Capture Preference Keys
     public static final String KEY_ENABLE_IMAGE_CAPTURE = "enable_image_capture";
 
+    // PCI Capture Mode Preference Keys
+    public static final String KEY_PCI_MODE              = "pci_mode_enabled";
+    public static final String KEY_PCI_CAPTURE_INTERVAL  = "pci_capture_interval_meters";
+    public static final float  DEFAULT_PCI_CAPTURE_INTERVAL = 3.0f;
+    public static final String KEY_PCI_MOUNT_HEIGHT_M    = "pci_mount_height_m";
+    public static final float  DEFAULT_PCI_MOUNT_HEIGHT_M   = 1.4f;
+    public static final String KEY_PCI_MAX_RESOLUTION    = "pci_max_resolution";
+
     // Auto-Pause Preference Keys
     public static final String KEY_AUTO_PAUSE_ENABLED = "auto_pause_enabled";
     public static final String KEY_AUTO_PAUSE_DWELL_SECONDS = "auto_pause_dwell_seconds";
@@ -83,6 +91,19 @@ public class SettingsActivity extends AppCompatActivity {
     private TextView labelCaptureInterval;
     private TextView captureIntervalHelp;
     private SwitchMaterial switchEnableImageCapture;
+
+    // PCI Capture Mode UI Elements
+    private SwitchMaterial switchPciMode;
+    private SwitchMaterial switchPciMaxResolution;
+    private Slider sliderPciInterval;
+    private Slider sliderPciMountHeight;
+    private TextView textPciIntervalValue;
+    private TextView textPciMountHeightValue;
+    private TextView labelPciInterval;
+    private TextView labelPciMountHeight;
+    private TextView pciIntervalHelp;
+    private TextView pciMountHeightHelp;
+    private TextView pciMaxResolutionHelp;
 
     // Auto-Pause UI Elements
     private SwitchMaterial switchAutoPauseEnabled;
@@ -167,6 +188,9 @@ public class SettingsActivity extends AppCompatActivity {
         // --- General Settings ---
         setupGeneralSettings();
 
+        // --- PCI Capture Mode Settings ---
+        setupPciSettings();
+
         // --- Auto-Pause Settings ---
         setupAutoPauseSettings();
 
@@ -199,6 +223,97 @@ public class SettingsActivity extends AppCompatActivity {
         switchKeepScreenOn.setOnCheckedChangeListener((buttonView, isChecked) -> {
             surveyPrefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, isChecked).apply();
         });
+    }
+
+    /**
+     * Wire the PCI capture-mode card. PCI mode records high-resolution stills at a tight
+     * distance interval for backend pavement-condition scoring; video and sign detection are
+     * forced off while it is active so the JPEG reaches the model unmodified and at full
+     * sensor resolution. IRI (accelerometer) recording is camera-independent and unaffected.
+     */
+    private void setupPciSettings() {
+        switchPciMode           = findViewById(R.id.switchPciMode);
+        switchPciMaxResolution  = findViewById(R.id.switchPciMaxResolution);
+        sliderPciInterval       = findViewById(R.id.sliderPciInterval);
+        sliderPciMountHeight    = findViewById(R.id.sliderPciMountHeight);
+        textPciIntervalValue    = findViewById(R.id.textPciIntervalValue);
+        textPciMountHeightValue = findViewById(R.id.textPciMountHeightValue);
+        labelPciInterval        = findViewById(R.id.labelPciInterval);
+        labelPciMountHeight     = findViewById(R.id.labelPciMountHeight);
+        pciIntervalHelp         = findViewById(R.id.pciIntervalHelp);
+        pciMountHeightHelp      = findViewById(R.id.pciMountHeightHelp);
+        pciMaxResolutionHelp    = findViewById(R.id.pciMaxResolutionHelp);
+
+        boolean pciEnabled = surveyPrefs.getBoolean(KEY_PCI_MODE, false);
+        boolean maxResolution = surveyPrefs.getBoolean(KEY_PCI_MAX_RESOLUTION, false);
+        // Snap before setValue - Material Slider throws if the stored value is off-step.
+        float savedInterval = snapToSliderStep(
+                surveyPrefs.getFloat(KEY_PCI_CAPTURE_INTERVAL, DEFAULT_PCI_CAPTURE_INTERVAL),
+                1.0f, 10.0f, 0.5f);
+        float savedMountHeight = snapToSliderStep(
+                surveyPrefs.getFloat(KEY_PCI_MOUNT_HEIGHT_M, DEFAULT_PCI_MOUNT_HEIGHT_M),
+                0.8f, 2.5f, 0.05f);
+
+        switchPciMode.setChecked(pciEnabled);
+        switchPciMaxResolution.setChecked(maxResolution);
+        sliderPciInterval.setValue(savedInterval);
+        sliderPciMountHeight.setValue(savedMountHeight);
+        updatePciIntervalLabel(savedInterval);
+        updatePciMountHeightLabel(savedMountHeight);
+        applyPciSubControlsEnabled(pciEnabled);
+
+        switchPciMode.setOnCheckedChangeListener((b, isChecked) -> {
+            surveyPrefs.edit().putBoolean(KEY_PCI_MODE, isChecked).apply();
+            applyPciSubControlsEnabled(isChecked);
+            if (isChecked) {
+                Toast.makeText(this,
+                        "PCI mode on - video and sign detection are disabled during surveys",
+                        Toast.LENGTH_LONG).show();
+            }
+        });
+
+        switchPciMaxResolution.setOnCheckedChangeListener((b, isChecked) ->
+                surveyPrefs.edit().putBoolean(KEY_PCI_MAX_RESOLUTION, isChecked).apply());
+
+        sliderPciInterval.addOnChangeListener((slider, value, fromUser) -> {
+            updatePciIntervalLabel(value);
+            if (fromUser) {
+                surveyPrefs.edit().putFloat(KEY_PCI_CAPTURE_INTERVAL, value).apply();
+            }
+        });
+
+        sliderPciMountHeight.addOnChangeListener((slider, value, fromUser) -> {
+            updatePciMountHeightLabel(value);
+            if (fromUser) {
+                surveyPrefs.edit().putFloat(KEY_PCI_MOUNT_HEIGHT_M, value).apply();
+            }
+        });
+    }
+
+    private void updatePciIntervalLabel(float meters) {
+        textPciIntervalValue.setText(String.format(Locale.US, "%.1f m", meters));
+    }
+
+    private void updatePciMountHeightLabel(float meters) {
+        textPciMountHeightValue.setText(String.format(Locale.US, "%.2f m", meters));
+    }
+
+    /** Grey out the PCI sub-controls when the master toggle is off. */
+    private void applyPciSubControlsEnabled(boolean enabled) {
+        float alpha = enabled ? 1.0f : 0.4f;
+        sliderPciInterval.setEnabled(enabled);
+        sliderPciInterval.setAlpha(alpha);
+        sliderPciMountHeight.setEnabled(enabled);
+        sliderPciMountHeight.setAlpha(alpha);
+        switchPciMaxResolution.setEnabled(enabled);
+        switchPciMaxResolution.setAlpha(alpha);
+        textPciIntervalValue.setAlpha(alpha);
+        textPciMountHeightValue.setAlpha(alpha);
+        if (labelPciInterval != null) labelPciInterval.setAlpha(alpha);
+        if (labelPciMountHeight != null) labelPciMountHeight.setAlpha(alpha);
+        if (pciIntervalHelp != null) pciIntervalHelp.setAlpha(alpha);
+        if (pciMountHeightHelp != null) pciMountHeightHelp.setAlpha(alpha);
+        if (pciMaxResolutionHelp != null) pciMaxResolutionHelp.setAlpha(alpha);
     }
 
     private void setupAutoPauseSettings() {

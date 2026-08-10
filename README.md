@@ -2,7 +2,7 @@
 
 Paveagent is a native Android application designed for road condition surveying. It leverages the device's GPS, accelerometer, and camera to collect data on International Roughness Index (IRI), speed, and location.
 
-**Version:** 1.3.1
+**Version:** 1.4.0
 **Architecture:** Java + XML (Fragment-based)
 
 ## Features
@@ -17,6 +17,12 @@ Paveagent is a native Android application designed for road condition surveying.
   - Syncs with survey pause/resume
   - Smart export (direct MP4 or ZIP for multiple segments)
 - **Interval-Based Image Capture**: Automatically captures images at configurable distance intervals (5-100m) with GPS metadata in filenames.
+- **PCI Capture Mode**: High-resolution stills for backend Pavement Condition Index scoring, recorded in the same drive as the eIRI survey:
+  - Tight distance intervals (1-10 m, default 3 m) at maximum still quality (q95, ~3200x2400)
+  - GPS written into image EXIF; heading, spacing and accuracy logged per image in `pci.jsonl`
+  - Adaptive interval widens automatically when the vehicle outruns the shutter, so coverage stays uniform
+  - Camera mount height and measured pitch/roll recorded with the survey
+  - Video recording and sign detection are disabled while active; eIRI recording is unaffected
 - **Survey Management**: View, retry upload, and delete survey records.
 - **Media Export**: Export survey images and videos as ZIP files for sharing or download.
 - **Storage Management**: Smart pre-flight and ongoing storage checks with low-storage alerts prevent data loss.
@@ -67,16 +73,19 @@ This project follows a standard Android MVVM-like architecture using Fragments a
 
 ### Key Components
 
-- **`MainActivityNew.java`**: The main entry point that hosts the navigation and fragments.
-- **`SurveyManager.java`**: Singleton class handling all sensor (Accelerometer) and GPS (LocationManager/FusedLocationProvider) logic.
+- **`MainActivity.java`**: The main entry point that hosts the navigation and fragments.
+- **`SurveyManager.java`**: Singleton class handling all sensor (Accelerometer) and GPS (LocationManager/FusedLocationProvider) logic, plus PCI capture pacing.
+- **`SurveyForegroundService.java`**: Owns the CameraX session (preview, image capture, video) for the duration of a survey.
+- **`PciStreamWriter.java`**: Writes `pci.jsonl`, one record per saved PCI still.
 - **`SplashActivity.java`**: Animated splash screen.
 
 ### Fragments (UI)
 
 - **`HomeFragment`**: Dashboard showing total surveys and upload stats.
-- **`ActiveSurveyFragment`**: HUD overlay for active recording (Speed, Distance, Time, IRI).
-- **`SettingsFragment`**: Configuration for photo interval, video toggles, and units.
+- **`ActiveSurveyFragment`**: HUD overlay for active recording (Speed, Distance, Time, IRI, PCI status).
 - **`UploadsFragment`**: List of past surveys with upload status.
+
+Settings live in **`SettingsActivity`** (not a fragment): capture and PCI intervals, video toggles, detection, auto-pause, and IRI calibration.
 
 ### Data Layer
 
@@ -119,6 +128,81 @@ The app requires the following permissions:
 ---
 
 ## Changelog
+
+### 2026-08-09 (v1.4.0) - PCI Capture Mode
+
+#### Overview
+Added a PCI (Pavement Condition Index) capture mode so a single survey drive can produce both eIRI
+data and the high-resolution still imagery the backend segmentation model needs. Previously this
+would have required a second drive with a separate app.
+
+#### New Features
+- **PCI capture mode** (Settings → PCI Capture Mode). While active:
+  - Binds only Preview + ImageCapture at `MAXIMIZE_QUALITY`, JPEG q95, targeting ~3200x2400
+    (matching the analysis model), forced to landscape output. An optional
+    "Use Maximum Camera Resolution" toggle uses the sensor's largest still size instead.
+  - Video recording and road-sign detection are forced off. The detection path re-encodes JPEGs at
+    q85 and draws boxes into the pixels, which corrupts the segmentation input; binding
+    VideoCapture costs still resolution on most devices.
+  - eIRI/accelerometer recording is camera-independent and continues unchanged.
+- **GPS EXIF on captured stills** via `ImageCapture.Metadata.setLocation()` — injected while
+  CameraX writes the file, with no re-encode.
+- **`pci.jsonl` sidecar**: one record per saved image — `{seq, filename, timestamp, lat, lng,
+  accuracy, headingDeg, headingSource, speedKmh, distanceFromLastM}`. Written off the main thread.
+- **Adaptive capture interval**: captures are serial, so the tightest achievable spacing is
+  `speed x shutter latency`. When the configured interval is unattainable the effective interval
+  widens instead of dropping triggers, keeping coverage uniform. The HUD shows the live spacing
+  (`Recording PCI · 5.0 m (auto) · 142 imgs`) and a throttled toast suggests a sustainable speed.
+- **Mount metadata**: configurable camera height, plus pitch/roll measured from averaged gravity
+  over ~2 s at survey start (only accepted while stationary; otherwise flagged invalid).
+- **Compass heading** from GPS course-over-ground above ~7 km/h, recorded per image and sent to the
+  backend `notify-upload` endpoint.
+- **Export manifest**: PCI ZIP exports now contain `pci.jsonl`, `metadata.json` and a generated
+  `manifest.json` describing the camera, mount, capture settings and which EXIF tags are present.
+
+#### Improvements
+- `imagesCaptured` is now written to `metadata.json` and `summary.json` for **all** surveys — it
+  previously existed only in `session.json`.
+- PCI surveys raise the low-storage floor to 2 GB (warning at 5 GB); the 100 MB image-only floor is
+  seconds of recording at 4-6 MB per still.
+- Supabase image upload now reads `.jpeg`/`.png` as well as `.jpg`, matching the ZIP export filter,
+  and prefers `pci.jsonl` over filename parsing for coordinates and timestamps.
+
+#### Notes / Constraints
+- **PCI spacing is a separate preference.** `KEY_CAPTURE_INTERVAL` also drives IRI interval
+  segmentation, so PCI uses `KEY_PCI_CAPTURE_INTERVAL` to avoid changing eIRI granularity.
+- **Heading is GPS-only.** Magnetometer fusion was deliberately left out — inside a steel vehicle,
+  beside speaker magnets and an often-magnetic mount, it adds error rather than accuracy.
+- **`compass_heading` / `metadata` columns are gated off.** `SupabaseClient` writes them only when
+  `SURVEY_IMAGES_HAS_PCI_COLUMNS` is `true`; set it once the `survey_images` migration lands.
+- Sustainable survey speed depends on per-device shutter latency and should be measured on the
+  target handset before committing to an interval.
+
+#### New Settings (PCI Capture Mode section)
+| Setting | Range | Default |
+|---------|-------|---------|
+| PCI Capture Mode | on/off | off |
+| PCI Capture Interval | 1-10 m (0.5 step) | 3.0 m |
+| Camera Mount Height | 0.8-2.5 m (0.05 step) | 1.40 m |
+| Use Maximum Camera Resolution | on/off | off |
+
+#### Files Added
+- `survey/PciStreamWriter.java`
+
+#### Files Modified
+- `SettingsActivity.java`, `res/layout/activity_settings.xml` — PCI settings card
+- `survey/SurveyForegroundService.java` — PCI extras, `bindPciUseCases()`, retained `Camera` handle
+- `ui/survey/ActiveSurveyFragment.java` — mode plumbing, EXIF metadata, latency measurement, skip
+  counting, PCI HUD status, PCI storage thresholds
+- `survey/SurveyManager.java` — PCI interval + adaptive pacing, heading, `pci.jsonl` writer and
+  executor, mount orientation, faster location updates in PCI mode
+- `survey/SurveySessionWriter.java` — PCI fields on `SessionSnapshot` (guarded, so non-PCI
+  `session.json` is unchanged)
+- `survey/SurveyPersistence.java` — image count + PCI block in both the completed and recovered paths
+- `survey/SurveyRecoveryManager.java` — `pci.jsonl` recovery heuristics
+- `worker/ImageZipWorker.java` — sidecars + `manifest.json`
+- `data/SupabaseClient.java` — PCI-aware image rows, `notify-upload` wiring
+- `app/build.gradle` — `androidx.exifinterface:exifinterface:1.3.7`
 
 ### 2026-06-18 12:45 (v1.3.1) - IRI Calibration & LCMS Alignment
 
@@ -322,7 +406,6 @@ Recalibrated the eIRI calculation pipeline to align with LCMS (Laser Crack Measu
 
 #### Files Modified
 - `data/SupabaseClient.java` - Updated Supabase credentials
-- `ANDROID_INTEGRATION.md` - Updated with actual credentials and schema documentation
 
 ---
 

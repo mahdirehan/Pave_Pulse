@@ -20,6 +20,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.StatFs;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.util.Log;
@@ -86,6 +87,9 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     private static final long WARNING_STORAGE_BYTES     = 200 * 1024 * 1024;          // 200 MB image-only warning
     private static final long MIN_VIDEO_STORAGE_BYTES   = 1024L * 1024L * 1024L;      // 1 GB pre-flight gate
     private static final int  MAX_RETRY_COUNT           = 3;
+    // PCI stills are 4-6 MB each; the image-only floors above are a few seconds of recording.
+    private static final long PCI_MIN_STORAGE_BYTES     = 2L * 1024 * 1024 * 1024;     // 2 GB
+    private static final long PCI_WARNING_STORAGE_BYTES = 5L * 1024 * 1024 * 1024;     // 5 GB
 
     // ==================== UI Elements ====================
     private PreviewView cameraPreview;
@@ -133,6 +137,18 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     private boolean audioEnabled    = true;
     private String  videoQuality    = SettingsActivity.DEFAULT_VIDEO_QUALITY;
     private boolean imageCaptureEnabled = true; // user toggle for image capture during survey
+    // ==================== PCI capture mode ====================
+    /** When on, the survey records high-resolution stills for backend PCI scoring. */
+    private boolean pciMode = false;
+    private boolean pciMaxResolution = false;
+    private float pciIntervalMeters = SettingsActivity.DEFAULT_PCI_CAPTURE_INTERVAL;
+    /** Skips since the last pacing warning; the cumulative total lives on SurveyManager. */
+    private int pciSkipsSinceWarning = 0;
+    private long lastPaceWarnMs = 0L;
+    private boolean pciCameraInfoRecorded = false;
+    private static final long PACE_WARN_INTERVAL_MS = 30_000L;
+    private static final int  PACE_WARN_MIN_SKIPS   = 3;
+
     private boolean serviceStarted  = false; // true once we've called startForegroundService
     private boolean stopRequested   = false; // true once user taps STOP - delays final teardown until Finalize
     private final ExecutorService ioExec = Executors.newSingleThreadExecutor();
@@ -298,6 +314,25 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         detectionEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_DETECTION, true);
         showDetectionConfidence = prefs.getBoolean(SettingsActivity.KEY_SHOW_CONFIDENCE, false);
         minDetectionConfidence = prefs.getFloat(SettingsActivity.KEY_MIN_CONFIDENCE, 0.5f);
+
+        // PCI capture mode. Video and detection are mutually exclusive with it: the detection
+        // path re-encodes the JPEG at q85 and draws boxes into the pixels, and binding
+        // VideoCapture costs still resolution on most devices. Clear them here, before the
+        // service and the preflight storage gate read them.
+        pciMode = prefs.getBoolean(SettingsActivity.KEY_PCI_MODE, false);
+        if (pciMode) {
+            pciMaxResolution = prefs.getBoolean(SettingsActivity.KEY_PCI_MAX_RESOLUTION, false);
+            pciIntervalMeters = prefs.getFloat(SettingsActivity.KEY_PCI_CAPTURE_INTERVAL,
+                    SettingsActivity.DEFAULT_PCI_CAPTURE_INTERVAL);
+            imageCaptureEnabled = true;   // PCI mode is image capture; the toggle cannot veto it
+            Log.i(TAG, String.format(Locale.US,
+                    "PCI mode ON - forcing video/detection off (was video=%s detection=%s), "
+                            + "interval=%.1fm maxRes=%s",
+                    videoEnabled, detectionEnabled, pciIntervalMeters, pciMaxResolution));
+            videoEnabled = false;
+            audioEnabled = false;
+            detectionEnabled = false;
+        }
     }
 
     @Nullable
@@ -317,7 +352,7 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         startRecordingAnimation();
         startDurationTimer();
 
-        textRecordingMode.setText("Recording " + surveyMode.toUpperCase(Locale.US));
+        textRecordingMode.setText(recordingModeLabel());
 
         // Preflight storage gate (off-main-thread StatFs), then start service + survey.
         preflightVideoStorage(this::startSurveyAndService);
@@ -377,7 +412,7 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         // 2. Start the foreground service. It owns CameraX and (optionally) the video Recording.
         SurveyForegroundService.startFor(requireContext(),
                 surveyId, surveyName, videoEnabled, audioEnabled, videoQuality,
-                detectionEnabled, minDetectionConfidence);
+                detectionEnabled, minDetectionConfidence, pciMode, pciMaxResolution);
         serviceStarted = true;
 
         // 3. Bind to the service so we can get the Preview + ImageCapture handles.
@@ -466,7 +501,7 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         } else {
             buttonPause.setText("PAUSE");
             buttonPause.setIconResource(R.drawable.ic_pause);
-            textRecordingMode.setText("Recording " + surveyMode.toUpperCase(Locale.US));
+            textRecordingMode.setText(recordingModeLabel());
             textRecordingMode.setBackground(null);
             textRecordingMode.setAlpha(0.5f);
             textRecordingMode.setPadding(0, 0, 0, 0);
@@ -537,11 +572,16 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
             StatFs stat = new StatFs(storageDir.getPath());
             long availableBytes = stat.getAvailableBytes();
 
-            if (availableBytes < MIN_STORAGE_BYTES) {
-                showLowStorageDialog();
+            // PCI stills are 4-6 MB each at a few metres' spacing, so the 100 MB image-only
+            // floor buys only seconds of recording before writes start failing mid-survey.
+            long minBytes = pciMode ? PCI_MIN_STORAGE_BYTES : MIN_STORAGE_BYTES;
+            long warnBytes = pciMode ? PCI_WARNING_STORAGE_BYTES : WARNING_STORAGE_BYTES;
+
+            if (availableBytes < minBytes) {
+                showLowStorageDialog(minBytes);
                 return false;
-            } else if (availableBytes < WARNING_STORAGE_BYTES && !lowStorageWarningShown) {
-                showStorageWarning();
+            } else if (availableBytes < warnBytes && !lowStorageWarningShown) {
+                showStorageWarning(warnBytes);
                 lowStorageWarningShown = true;
             }
             return true;
@@ -551,22 +591,33 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         }
     }
 
-    private void showLowStorageDialog() {
+    private void showLowStorageDialog(long thresholdBytes) {
         if (getActivity() == null) return;
         getActivity().runOnUiThread(() ->
                 new AlertDialog.Builder(requireContext())
                     .setTitle("Low Storage")
-                    .setMessage("Device storage is critically low (< 100MB). Image capture has been paused to prevent data loss. Please free up space.")
+                    .setMessage(String.format(Locale.US,
+                            "Device storage is critically low (< %s). Image capture has been "
+                                    + "paused to prevent data loss. Please free up space.",
+                            formatBytes(thresholdBytes)))
                     .setPositiveButton("OK", null)
                     .show());
     }
 
-    private void showStorageWarning() {
+    private void showStorageWarning(long thresholdBytes) {
         if (getActivity() == null) return;
         getActivity().runOnUiThread(() ->
                 Toast.makeText(requireContext(),
-                        "Warning: Storage running low (< 200MB)",
+                        String.format(Locale.US, "Warning: Storage running low (< %s)",
+                                formatBytes(thresholdBytes)),
                         Toast.LENGTH_LONG).show());
+    }
+
+    private static String formatBytes(long bytes) {
+        long mb = bytes / (1024 * 1024);
+        return (mb >= 1024)
+                ? String.format(Locale.US, "%.1f GB", mb / 1024f)
+                : String.format(Locale.US, "%d MB", mb);
     }
 
     // ==================== Image capture ====================
@@ -589,6 +640,15 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     private void captureAndSaveImage(Location location, String surveyId) {
         // Mutex to prevent overlapping captures which can cause OOM on long surveys
         if (!captureInProgress.compareAndSet(false, true)) {
+            // The distance threshold fired while the previous shot was still being written.
+            // This is the only path where a trigger produces no image, so it is the only
+            // place a skip is counted - the imageCapture==null branch below is a bind
+            // failure, a different fault class.
+            if (pciMode) {
+                surveyManager.notePciSkippedTrigger();
+                pciSkipsSinceWarning++;
+                maybeWarnTooFastForPci();
+            }
             Log.d(TAG, "Capture already in progress, skipping trigger");
             return;
         }
@@ -618,16 +678,30 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         final File photoFile = new File(imagesDir, filename);
 
         if (!detectionEnabled) {
-            // Fast path: write straight to disk via OutputFileOptions.
+            // Fast path: write straight to disk via OutputFileOptions. CameraX streams the
+            // HAL's JPEG bytes through untouched, so the sensor's own EXIF survives; passing
+            // Metadata with a location makes it inject GPS tags during that write, with no
+            // re-encode and no second pass over the file.
+            ImageCapture.Metadata metadata = new ImageCapture.Metadata();
+            metadata.setLocation(location);
             ImageCapture.OutputFileOptions outputOptions =
-                    new ImageCapture.OutputFileOptions.Builder(photoFile).build();
+                    new ImageCapture.OutputFileOptions.Builder(photoFile)
+                            .setMetadata(metadata)
+                            .build();
             final Location capturedLoc = location; // Capture for callback
+            final float headingDeg = surveyManager.getHeadingDegrees();
+            final String headingSource = SurveyManager.headingSourceFor(headingDeg);
+            // elapsedRealtime, not currentTimeMillis: an NTP step mid-survey would poison the
+            // latency EMA that the adaptive interval depends on.
+            final long shutterMs = SystemClock.elapsedRealtime();
             imageCapture.takePicture(outputOptions,
                     ContextCompat.getMainExecutor(requireContext()),
                     new ImageCapture.OnImageSavedCallback() {
                         @Override
                         public void onImageSaved(@NonNull ImageCapture.OutputFileResults output) {
-                            onImageCaptureSucceeded(filename, Collections.<Detection>emptyList(), capturedLoc);
+                            long latencyMs = SystemClock.elapsedRealtime() - shutterMs;
+                            onImageCaptureSucceeded(filename, Collections.<Detection>emptyList(),
+                                    capturedLoc, headingDeg, headingSource, latencyMs);
                         }
 
                         @Override
@@ -731,19 +805,35 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         }
     }
 
-    private void onImageCaptureSucceeded(String filename, List<Detection> detsAtCapture, 
+    private void onImageCaptureSucceeded(String filename, List<Detection> detsAtCapture,
                                          @Nullable Location capturedLocation) {
+        onImageCaptureSucceeded(filename, detsAtCapture, capturedLocation,
+                Float.NaN, null, 0L);
+    }
+
+    private void onImageCaptureSucceeded(String filename, List<Detection> detsAtCapture,
+                                         @Nullable Location capturedLocation,
+                                         float headingDeg, @Nullable String headingSource,
+                                         long captureLatencyMs) {
         // Release capture mutex so next capture can proceed
         captureInProgress.set(false);
-        
+
         imagesCaptured++;
-        // Use the new confirmation method which updates lastCaptureLocation only on success
-        if (capturedLocation != null) {
-            surveyManager.confirmImageCaptureSuccess(capturedLocation);
-        } else {
-            // Fallback for cases where location isn't available (shouldn't happen normally)
-            surveyManager.confirmImageCaptureSuccess(null);
+        // Record the still format once, at the first capture - getResolutionInfo() is only
+        // populated after the use case is attached, which is well after onServiceConnected.
+        if (pciMode && !pciCameraInfoRecorded && boundService != null) {
+            android.util.Size res = boundService.getPciResolution();
+            surveyManager.setPciCameraInfo(
+                    res != null ? res.getWidth() + "x" + res.getHeight() : null,
+                    boundService.getPciJpegQuality());
+            pciCameraInfoRecorded = true;
+            Log.i(TAG, "PCI still format recorded: " + res
+                    + " q" + boundService.getPciJpegQuality());
         }
+        // Use the new confirmation method which updates lastCaptureLocation only on success.
+        // In PCI mode this also emits the pci.jsonl record and feeds the adaptive interval.
+        surveyManager.confirmImageCaptureSuccess(capturedLocation, filename,
+                headingDeg, headingSource, captureLatencyMs);
         // Reset error count on successful capture so we get fresh retries for future errors
         captureErrorCount = 0;
         
@@ -755,6 +845,32 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         }
         provideCaptureFeedback();
         updateImageStats();
+    }
+
+    /**
+     * Warn when the vehicle is outrunning the shutter. The adaptive interval already keeps
+     * coverage uniform by widening the spacing, so this is advisory: it tells the driver what
+     * speed would actually deliver the interval they configured.
+     *
+     * <p>Throttled hard - a single skip at a junction must not nag, and a driver cannot read
+     * a toast that fires every few seconds.
+     */
+    private void maybeWarnTooFastForPci() {
+        if (pciSkipsSinceWarning < PACE_WARN_MIN_SKIPS) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastPaceWarnMs < PACE_WARN_INTERVAL_MS) return;
+        lastPaceWarnMs = now;
+        pciSkipsSinceWarning = 0;
+
+        float sustainableKmh = surveyManager.getSustainablePciSpeedKmh();
+        if (Float.isNaN(sustainableKmh)) return;
+        postOnUi(() -> {
+            if (getContext() == null) return;
+            Toast.makeText(requireContext(), String.format(Locale.US,
+                            "Too fast for %.1f m spacing - slow to about %.0f km/h",
+                            pciIntervalMeters, sustainableKmh),
+                    Toast.LENGTH_LONG).show();
+        });
     }
 
     private void onImageCaptureFailed(ImageCaptureException exception, Location location,
@@ -847,9 +963,31 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
 
     private void updateImageStats() {
         if (getActivity() == null) return;
-        getActivity().runOnUiThread(() ->
-                textIriStats.setText(String.format(Locale.US,
-                        "MAX IRI: %.1f \u2022 IMAGES: %d", maxIRI, imagesCaptured)));
+        getActivity().runOnUiThread(() -> {
+            textIriStats.setText(String.format(Locale.US,
+                    "MAX IRI: %.1f \u2022 IMAGES: %d", maxIRI, imagesCaptured));
+            if (pciMode && !surveyManager.isPaused()) {
+                // Keep the effective spacing visible - a driver cannot read a 3 s toast.
+                textRecordingMode.setText(recordingModeLabel());
+            }
+        });
+    }
+
+    /**
+     * HUD label for the recording state. In PCI mode this doubles as the mode indicator and
+     * the live pacing readout, so the operator can see at a glance that they are in PCI mode
+     * and whether the camera is keeping up with the configured interval.
+     */
+    private String recordingModeLabel() {
+        if (!pciMode) {
+            return "Recording " + surveyMode.toUpperCase(Locale.US);
+        }
+        float effective = surveyManager.getEffectiveCaptureIntervalMeters();
+        String spacing = (effective > pciIntervalMeters + 0.05f)
+                ? String.format(Locale.US, "%.1f m (auto)", effective)
+                : String.format(Locale.US, "%.1f m", pciIntervalMeters);
+        return String.format(Locale.US, "Recording PCI \u00b7 %s \u00b7 %d imgs",
+                spacing, imagesCaptured);
     }
 
     // ==================== Battery monitor ====================
