@@ -378,6 +378,7 @@ public class SupabaseClient {
                     MediaType.parse("application/json; charset=utf-8"),
                     jsonData.toString()))
                 .addHeader("apikey", SUPABASE_KEY)
+                .addHeader("Authorization", "Bearer " + SUPABASE_KEY)
                 .addHeader("Content-Type", "application/json")
                 .addHeader("Prefer", "return=representation")
                 .build();
@@ -789,6 +790,7 @@ public class SupabaseClient {
                 .url(url)
                 .post(body)
                 .addHeader("apikey", SUPABASE_KEY)
+                .addHeader("Authorization", "Bearer " + SUPABASE_KEY)
                 .addHeader("Content-Type", "application/json")
                 .addHeader("Prefer", "return=representation")
                 .build();
@@ -958,6 +960,7 @@ public class SupabaseClient {
                     MediaType.parse("application/json; charset=utf-8"),
                     testData.toString()))
                 .addHeader("apikey", SUPABASE_KEY)
+                .addHeader("Authorization", "Bearer " + SUPABASE_KEY)
                 .addHeader("Content-Type", "application/json")
                 .addHeader("Prefer", "return=representation")
                 .build();
