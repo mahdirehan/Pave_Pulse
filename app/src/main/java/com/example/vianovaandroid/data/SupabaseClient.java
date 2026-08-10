@@ -101,6 +101,151 @@ public class SupabaseClient {
         }
     }
 
+    /**
+     * Upload-ready telemetry for the wide {@code survey} columns.
+     *
+     * <p>A live {@link SurveyData} straight out of {@code SurveyManager} carries the full sample
+     * arrays, but one rehydrated by {@code SurveyCatalog} for the history list does not: that
+     * loader hands back empty arrays and zeroed coordinates so listing surveys stays cheap.
+     * Uploads run from the history screen, so without a fallback every row landed with
+     * {@code gps_path: []}, {@code speeds: []} and {@code start_latitude: 0}. The samples do
+     * survive in {@code metadata.json}'s interval blocks, so fall back to those.
+     */
+    private static final class SurveyTelemetry {
+        final JSONArray gpsPath = new JSONArray();
+        final JSONArray speeds = new JSONArray();
+        final JSONArray verticalAccelerations = new JSONArray();
+        final JSONArray horizontalAccelerations = new JSONArray();
+        double startLatitude;
+        double startLongitude;
+        double endLatitude;
+        double endLongitude;
+        double maxSpeed;
+        double maxVerticalAcceleration;
+        double maxHorizontalAcceleration;
+    }
+
+    /**
+     * Collect the sample series and measured maxima for one survey, preferring the in-memory
+     * {@link SurveyData} and falling back per-field to {@code expandedMetadata}.
+     */
+    @NonNull
+    private SurveyTelemetry buildTelemetry(@NonNull SurveyData surveyData,
+                                           @NonNull JSONObject expandedMetadata,
+                                           @NonNull SimpleDateFormat isoFormat) {
+        SurveyTelemetry telemetry = new SurveyTelemetry();
+
+        telemetry.startLatitude = surveyData.getStartLatitude();
+        telemetry.startLongitude = surveyData.getStartLongitude();
+        telemetry.endLatitude = surveyData.getEndLatitude();
+        telemetry.endLongitude = surveyData.getEndLongitude();
+
+        for (GpsPoint point : surveyData.getGpsPath()) {
+            try {
+                JSONObject pointObj = new JSONObject();
+                pointObj.put("lat", point.getLatitude());
+                pointObj.put("lng", point.getLongitude());
+                pointObj.put("alt", point.getAltitude());
+                pointObj.put("timestamp", isoFormat.format(new Date(point.getTimestamp())));
+                telemetry.gpsPath.put(pointObj);
+            } catch (JSONException e) {
+                Log.w(TAG, "Skipping malformed GPS point", e);
+            }
+        }
+        for (Float speed : surveyData.getSpeeds()) {
+            if (speed == null) continue;
+            putNumber(telemetry.speeds, speed);
+            telemetry.maxSpeed = Math.max(telemetry.maxSpeed, speed);
+        }
+        for (Float accel : surveyData.getVerticalAccelerations()) {
+            if (accel == null) continue;
+            putNumber(telemetry.verticalAccelerations, accel);
+            telemetry.maxVerticalAcceleration = Math.max(telemetry.maxVerticalAcceleration, accel);
+        }
+        for (Float accel : surveyData.getHorizontalAccelerations()) {
+            if (accel == null) continue;
+            putNumber(telemetry.horizontalAccelerations, accel);
+            telemetry.maxHorizontalAcceleration = Math.max(telemetry.maxHorizontalAcceleration, accel);
+        }
+
+        JSONArray intervals = expandedMetadata.optJSONArray("intervals");
+        if (intervals == null || intervals.length() == 0) {
+            return telemetry;
+        }
+
+        // Only backfill series the live object did not supply, so a fresh upload keeps its
+        // richer per-point data (altitude and timestamps, which intervals.jsonl does not store).
+        boolean needGps = telemetry.gpsPath.length() == 0;
+        boolean needSpeeds = telemetry.speeds.length() == 0;
+        boolean needVertical = telemetry.verticalAccelerations.length() == 0;
+        boolean needFix = telemetry.startLatitude == 0 && telemetry.startLongitude == 0;
+
+        for (int i = 0; i < intervals.length(); i++) {
+            JSONObject interval = intervals.optJSONObject(i);
+            if (interval == null) continue;
+
+            telemetry.maxSpeed = Math.max(
+                    telemetry.maxSpeed, interval.optDouble("maxSpeedKmh", 0));
+            telemetry.maxVerticalAcceleration = Math.max(
+                    telemetry.maxVerticalAcceleration, interval.optDouble("maxVerticalAccelerationMss", 0));
+            telemetry.maxHorizontalAcceleration = Math.max(
+                    telemetry.maxHorizontalAcceleration, interval.optDouble("maxHorizontalAccelerationMss", 0));
+
+            if (needFix) {
+                if (i == 0) {
+                    telemetry.startLatitude = interval.optDouble("startLatitude", 0);
+                    telemetry.startLongitude = interval.optDouble("startLongitude", 0);
+                }
+                telemetry.endLatitude = interval.optDouble("endLatitude", telemetry.endLatitude);
+                telemetry.endLongitude = interval.optDouble("endLongitude", telemetry.endLongitude);
+            }
+            if (needGps) {
+                JSONArray path = interval.optJSONArray("gpsPath");
+                for (int p = 0; path != null && p < path.length(); p++) {
+                    JSONArray pair = path.optJSONArray(p);  // [lat, lng]
+                    if (pair == null || pair.length() < 2) continue;
+                    try {
+                        JSONObject pointObj = new JSONObject();
+                        pointObj.put("lat", pair.optDouble(0));
+                        pointObj.put("lng", pair.optDouble(1));
+                        telemetry.gpsPath.put(pointObj);
+                    } catch (JSONException e) {
+                        Log.w(TAG, "Skipping malformed interval GPS point", e);
+                    }
+                }
+            }
+            if (needSpeeds) {
+                appendNumbers(telemetry.speeds, interval.optJSONArray("speeds"));
+            }
+            if (needVertical) {
+                appendNumbers(telemetry.verticalAccelerations,
+                        interval.optJSONArray("verticalAccelerations"));
+            }
+        }
+
+        // intervals.jsonl stores no per-sample horizontal series, only each interval's maximum,
+        // so horizontal_accelerations stays empty on a survey rehydrated from disk.
+        telemetry.maxSpeed = Math.max(telemetry.maxSpeed, expandedMetadata.optDouble("maxSpeedKmh", 0));
+        return telemetry;
+    }
+
+    private static void appendNumbers(@NonNull JSONArray target, @Nullable JSONArray source) {
+        for (int i = 0; source != null && i < source.length(); i++) {
+            putNumber(target, source.optDouble(i, 0));
+        }
+    }
+
+    /**
+     * Append one sample. {@code JSONArray.put(double)} throws on NaN/Infinity, which a dropped
+     * sensor reading can produce; skip those rather than failing the whole upload.
+     */
+    private static void putNumber(@NonNull JSONArray target, double value) {
+        if (Double.isNaN(value) || Double.isInfinite(value)) {
+            return;
+        }
+        target.put((Object) Double.valueOf(value));
+    }
+
     // ... rest of your existing methods ...
 
     private String getErrorMessage(Response response, String errorBody) {
@@ -162,34 +307,31 @@ public class SupabaseClient {
             // Log the date being sent
             Log.d(TAG, "Uploading with date: " + dateStr);
 
-            // Survey metrics
+            // metadata.json is the only place the full sample series survives once a survey has
+            // been reloaded from disk, so it feeds both json_metadata and the wide columns below.
+            JSONObject expandedMetadata = loadExpandedMetadata(surveyData.getSurveyId());
+            SurveyTelemetry telemetry = buildTelemetry(surveyData, expandedMetadata, isoFormat);
+
+            // Survey metrics. Maxima are measured values, never scaled from the average.
             jsonData.put("average_speed", surveyData.getAverageSpeed());
-            jsonData.put("max_speed", surveyData.getAverageSpeed() * 1.5);
+            jsonData.put("max_speed", telemetry.maxSpeed);
             jsonData.put("distance_km", surveyData.getTotalDistance());
-            
+
             // Populate sensor_data for fields not in main columns
             JSONObject sensorData = new JSONObject();
             sensorData.put("average_horizontal_acceleration", surveyData.getAverageHorizontalAcceleration());
             sensorData.put("average_vertical_acceleration", surveyData.getAverageVerticalAcceleration());
-            sensorData.put("max_horizontal_acceleration", surveyData.getAverageHorizontalAcceleration() * 1.5);
-            sensorData.put("max_vertical_acceleration", surveyData.getAverageVerticalAcceleration() * 1.5);
+            sensorData.put("max_horizontal_acceleration", telemetry.maxHorizontalAcceleration);
+            sensorData.put("max_vertical_acceleration", telemetry.maxVerticalAcceleration);
             jsonData.put("sensor_data", sensorData);
             
             // Explicitly set meta_data field with required structure
             JSONObject metaData = new JSONObject();
             
-            // Images (placeholder for now, needs real image logic if available in SurveyData)
-            JSONArray imagesArray = new JSONArray();
-            // TODO: If SurveyData has images, iterate and add them here.
-            // Example placeholder structure based on requirements:
-            // JSONObject imageObj = new JSONObject();
-            // JSONObject gpsObj = new JSONObject();
-            // gpsObj.put("lat", 0); gpsObj.put("lon", 0);
-            // imageObj.put("gps", gpsObj);
-            // imageObj.put("url", "http://placeholder");
-            // imageObj.put("filename", "placeholder.jpg");
-            // imagesArray.put(imageObj);
-            metaData.put("images", imagesArray);
+            // Images cannot be listed yet: each entry needs the storage URL that only exists once
+            // the file has uploaded. uploadSurveyImages(...) runs after this insert and patches the
+            // finished list back in via updateSurveyMetaDataImages(...), so start empty.
+            metaData.put("images", new JSONArray());
             
             metaData.put("source", "mobile_app");
             
@@ -201,18 +343,10 @@ public class SupabaseClient {
             );
             metaData.put("device_id", deviceId != null ? deviceId : "unknown_device");
             
-            // Intervals (placeholder array as requested)
-            JSONArray intervalsArray = new JSONArray();
-            // Add 10 empty objects as per example request, or actual intervals if we have them parsed in SurveyData
-            // Since SurveyData might not have detailed interval objects preserved in this flattened class, we start with empty placeholders or basic info
-            // The user request shows empty objects, likely meaning "populate if you have it, else list structure"
-            // We'll add what we have or empty ones.
-            // Let's try to match the "10 empty objects" requirement from the prompt's example if no real data, 
-            // but better to put real data if we can? The prompt says "Below is a sample format, follow the same format please".
-            // It lists 10 empty objects. We'll initialize it as an empty array and let backend/logic fill if needed, 
-            // OR if the user specifically wants 10 empty objects we can do that. 
-            // Assuming "intervals" key must exist. We'll populate it with empty array for now as we don't have interval objects in SurveyData class explicitly (it's flattened).
-            metaData.put("intervals", intervalsArray);
+            // The key is kept for consumers that expect it, but the interval blocks themselves go
+            // to json_metadata below — duplicating them into meta_data would double a payload that
+            // already runs to hundreds of samples per interval.
+            metaData.put("intervals", new JSONArray());
             
             metaData.put("surveyor_id", "e2e_tester"); // Fixed value as per request example
             
@@ -221,35 +355,19 @@ public class SupabaseClient {
             // ---------------------------------------------------------
             // Push the entire metadata.json file "as it is" to json_metadata
             // ---------------------------------------------------------
-            try {
-                jsonData.put("json_metadata", loadExpandedMetadata(surveyData.getSurveyId()));
-            } catch (Exception e) {
-                Log.e(TAG, "Error reading metadata.json", e);
-                jsonData.put("json_metadata", new JSONObject());
-            }
-            
+            jsonData.put("json_metadata", expandedMetadata);
+
             // Location data
-            jsonData.put("start_latitude", surveyData.getStartLatitude());
-            jsonData.put("start_longitude", surveyData.getStartLongitude());
-            jsonData.put("end_latitude", surveyData.getEndLatitude());
-            jsonData.put("end_longitude", surveyData.getEndLongitude());
+            jsonData.put("start_latitude", telemetry.startLatitude);
+            jsonData.put("start_longitude", telemetry.startLongitude);
+            jsonData.put("end_latitude", telemetry.endLatitude);
+            jsonData.put("end_longitude", telemetry.endLongitude);
 
-            // Convert arrays to JSONB format
-            JSONArray gpsPathArray = new JSONArray();
-            for (GpsPoint point : surveyData.getGpsPath()) {
-                JSONObject pointObj = new JSONObject();
-                pointObj.put("lat", point.getLatitude());
-                pointObj.put("lng", point.getLongitude());
-                pointObj.put("alt", point.getAltitude());
-                pointObj.put("timestamp", isoFormat.format(new Date(point.getTimestamp())));
-                gpsPathArray.put(pointObj);
-            }
-            jsonData.put("gps_path", gpsPathArray);
-
-            // Convert other arrays
-            jsonData.put("speeds", new JSONArray(surveyData.getSpeeds()));
-            jsonData.put("vertical_accelerations", new JSONArray(surveyData.getVerticalAccelerations()));
-            jsonData.put("horizontal_accelerations", new JSONArray(surveyData.getHorizontalAccelerations()));
+            // Sample series (JSONB columns)
+            jsonData.put("gps_path", telemetry.gpsPath);
+            jsonData.put("speeds", telemetry.speeds);
+            jsonData.put("vertical_accelerations", telemetry.verticalAccelerations);
+            jsonData.put("horizontal_accelerations", telemetry.horizontalAccelerations);
 
             // Log the complete JSON for debugging
             Log.d(TAG, "Complete upload JSON: " + jsonData.toString(2));
@@ -351,25 +469,29 @@ public class SupabaseClient {
                 // Log the date being sent
                 Log.d(TAG, "Uploading with date: " + dateStr);
 
-                // Survey metrics
+                // See uploadSurveyDataWithoutAuth: the sample series live in metadata.json once a
+                // survey has been reloaded from disk, so they feed the wide columns below too.
+                JSONObject expandedMetadata = loadExpandedMetadata(surveyData.getSurveyId());
+                SurveyTelemetry telemetry = buildTelemetry(surveyData, expandedMetadata, isoFormat);
+
+                // Survey metrics. Maxima are measured values, never scaled from the average.
                 jsonData.put("average_speed", surveyData.getAverageSpeed());
-                jsonData.put("max_speed", surveyData.getAverageSpeed() * 1.5);
+                jsonData.put("max_speed", telemetry.maxSpeed);
                 jsonData.put("distance_km", surveyData.getTotalDistance());
-                
+
                 // Populate sensor_data for fields not in main columns
                 JSONObject sensorData = new JSONObject();
                 sensorData.put("average_horizontal_acceleration", surveyData.getAverageHorizontalAcceleration());
                 sensorData.put("average_vertical_acceleration", surveyData.getAverageVerticalAcceleration());
-                sensorData.put("max_horizontal_acceleration", surveyData.getAverageHorizontalAcceleration() * 1.5);
-                sensorData.put("max_vertical_acceleration", surveyData.getAverageVerticalAcceleration() * 1.5);
+                sensorData.put("max_horizontal_acceleration", telemetry.maxHorizontalAcceleration);
+                sensorData.put("max_vertical_acceleration", telemetry.maxVerticalAcceleration);
                 jsonData.put("sensor_data", sensorData);
-                
+
                 // Explicitly set meta_data field with required structure
                 JSONObject metaData = new JSONObject();
-                
-                // Images
-                JSONArray imagesArray = new JSONArray();
-                metaData.put("images", imagesArray);
+
+                // Patched in by updateSurveyMetaDataImages(...) once the files have uploaded.
+                metaData.put("images", new JSONArray());
                 
                 metaData.put("source", "mobile_app");
                 
@@ -380,52 +502,35 @@ public class SupabaseClient {
                 );
                 metaData.put("device_id", deviceId != null ? deviceId : "unknown_device");
                 
-                // Intervals
-                JSONArray intervalsArray = new JSONArray();
-                metaData.put("intervals", intervalsArray);
-                
+                // Interval blocks go to json_metadata; see uploadSurveyDataWithoutAuth.
+                metaData.put("intervals", new JSONArray());
+
                 metaData.put("surveyor_id", "e2e_tester");
-                
+
                 jsonData.put("meta_data", metaData);
 
                 // ---------------------------------------------------------
                 // Push the entire metadata.json file "as it is" to json_metadata
                 // ---------------------------------------------------------
-                try {
-                    jsonData.put("json_metadata", loadExpandedMetadata(surveyData.getSurveyId()));
-                } catch (Exception e) {
-                    Log.e(TAG, "Error reading metadata.json", e);
-                    jsonData.put("json_metadata", new JSONObject());
-                }
-                
+                jsonData.put("json_metadata", expandedMetadata);
+
                 // Location data
-                jsonData.put("start_latitude", surveyData.getStartLatitude());
-                jsonData.put("start_longitude", surveyData.getStartLongitude());
-                jsonData.put("end_latitude", surveyData.getEndLatitude());
-                jsonData.put("end_longitude", surveyData.getEndLongitude());
+                jsonData.put("start_latitude", telemetry.startLatitude);
+                jsonData.put("start_longitude", telemetry.startLongitude);
+                jsonData.put("end_latitude", telemetry.endLatitude);
+                jsonData.put("end_longitude", telemetry.endLongitude);
 
-                // Convert arrays to JSONB format
-                JSONArray gpsPathArray = new JSONArray();
-                for (GpsPoint point : surveyData.getGpsPath()) {
-                    JSONObject pointObj = new JSONObject();
-                    pointObj.put("lat", point.getLatitude());
-                    pointObj.put("lng", point.getLongitude());
-                    pointObj.put("alt", point.getAltitude());
-                    pointObj.put("timestamp", isoFormat.format(new Date(point.getTimestamp())));
-                    gpsPathArray.put(pointObj);
-                }
-                jsonData.put("gps_path", gpsPathArray);
-
-                // Convert other arrays
-                jsonData.put("speeds", new JSONArray(surveyData.getSpeeds()));
-                jsonData.put("vertical_accelerations", new JSONArray(surveyData.getVerticalAccelerations()));
-                jsonData.put("horizontal_accelerations", new JSONArray(surveyData.getHorizontalAccelerations()));
+                // Sample series (JSONB columns)
+                jsonData.put("gps_path", telemetry.gpsPath);
+                jsonData.put("speeds", telemetry.speeds);
+                jsonData.put("vertical_accelerations", telemetry.verticalAccelerations);
+                jsonData.put("horizontal_accelerations", telemetry.horizontalAccelerations);
 
                 // Log the complete JSON for debugging
                 Log.d(TAG, "Complete upload JSON: " + jsonData.toString(2));
 
                 Request request = new Request.Builder()
-                    .url(SUPABASE_URL + "/rest/v1/surveys")
+                    .url(SUPABASE_URL + "/rest/v1/survey")
                     .post(RequestBody.create(
                         MediaType.parse("application/json; charset=utf-8"),
                         jsonData.toString()))
@@ -652,7 +757,7 @@ public class SupabaseClient {
 
     public void uploadSurveyToSupabase(JSONObject surveyData, SupabaseCallback callback) {
         try {
-            String url = SUPABASE_URL + "/rest/v1/surveys";
+            String url = SUPABASE_URL + "/rest/v1/survey";
             
             // Ensure all required fields are present with the correct names
             JSONObject formattedData = new JSONObject();
@@ -844,7 +949,7 @@ public class SupabaseClient {
             testData.put("vertical_accelerations", new JSONArray());  // JSONB DEFAULT '[]'::jsonb
             // testData.put("created_at", timestamp);  // Let DB default
 
-            final String url = SUPABASE_URL + "/rest/v1/surveys";
+            final String url = SUPABASE_URL + "/rest/v1/survey";
 
             // Create request without authentication
             final Request request = new Request.Builder()
@@ -988,7 +1093,7 @@ public class SupabaseClient {
                 testData.put("vertical_accelerations", new JSONArray());  // JSONB DEFAULT '[]'::jsonb
                 // testData.put("created_at", timestamp);  // Let DB default
 
-                final String url = SUPABASE_URL + "/rest/v1/surveys";
+                final String url = SUPABASE_URL + "/rest/v1/survey";
 
                 // Create request
                 final Request request = new Request.Builder()
@@ -1230,8 +1335,11 @@ public class SupabaseClient {
      * {@code survey_images} table. Until then those fields are omitted: PostgREST rejects an
      * insert naming an unknown column with HTTP 400, and the per-image error handling below
      * swallows failures and continues, so a premature flip would silently drop every row.
+     *
+     * Both columns verified present on the live project (PostgREST insert accepting
+     * {@code compass_heading} float + {@code metadata} jsonb), so the flip is safe.
      */
-    private static final boolean SURVEY_IMAGES_HAS_PCI_COLUMNS = false;
+    private static final boolean SURVEY_IMAGES_HAS_PCI_COLUMNS = true;
 
     public void uploadSurveyImages(String surveyId, int surveyDbId, File imagesDir, SupabaseCallback callback) {
         if (imagesDir == null || !imagesDir.exists() || !imagesDir.isDirectory()) {
