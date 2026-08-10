@@ -10,9 +10,11 @@ import android.widget.TextView;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
+import androidx.fragment.app.FragmentManager;
 
 import com.example.vianovaandroid.CalibrationActivity;
 import com.example.vianovaandroid.R;
+import com.google.android.material.appbar.MaterialToolbar;
 
 /**
  * Settings index — six rows that navigate to sub-screens.
@@ -33,9 +35,19 @@ public class SettingsFragment extends Fragment {
         return inflater.inflate(R.layout.fragment_settings_index, container, false);
     }
 
+    private MaterialToolbar toolbar;
+
     @Override
     public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
         super.onViewCreated(view, savedInstanceState);
+
+        toolbar = view.findViewById(R.id.toolbar);
+        toolbar.setNavigationOnClickListener(v -> goBack());
+        // The toolbar is shared between the index and its sub-screens, so it has to
+        // follow the child back stack: arrow + section name when a sub-screen is open,
+        // no arrow and "Settings" on the index itself.
+        getChildFragmentManager().addOnBackStackChangedListener(this::syncToolbar);
+        syncToolbar();
 
         ViewGroup list = view.findViewById(R.id.settingsIndexList);
         LayoutInflater inflater = LayoutInflater.from(requireContext());
@@ -76,5 +88,38 @@ public class SettingsFragment extends Fragment {
                 .replace(R.id.settingsSubScreenContainer, child)
                 .addToBackStack(title)
                 .commit();
+    }
+
+    /** Shows the arrow and the open section's name, or the plain index title. */
+    private void syncToolbar() {
+        FragmentManager fm = getChildFragmentManager();
+        int depth = fm.getBackStackEntryCount();
+        if (depth == 0) {
+            toolbar.setNavigationIcon(null);
+            toolbar.setTitle(R.string.tab_settings);
+        } else {
+            toolbar.setNavigationIcon(R.drawable.ic_arrow_back);
+            toolbar.setNavigationContentDescription(R.string.nav_back);
+            toolbar.setTitle(fm.getBackStackEntryAt(depth - 1).getName());
+        }
+    }
+
+    private void goBack() {
+        getChildFragmentManager().popBackStack();
+    }
+
+    /**
+     * Gives Settings first refusal on the back press. Without this, back inside a
+     * sub-screen falls through to MainActivity's tab handling and jumps to the Survey
+     * tab — losing the reader's place with no way back to where they were.
+     *
+     * @return true if a sub-screen was popped and the press is consumed.
+     */
+    public boolean onBackPressed() {
+        if (getChildFragmentManager().getBackStackEntryCount() > 0) {
+            getChildFragmentManager().popBackStackImmediate();
+            return true;
+        }
+        return false;
     }
 }

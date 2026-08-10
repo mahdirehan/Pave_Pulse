@@ -369,6 +369,13 @@ public class MainActivity extends AppCompatActivity
                 .show();
             return;
         }
+        // A Settings sub-screen owns the press before the tab bar does, otherwise back
+        // from a sub-screen would jump to the Survey tab instead of the index.
+        if (settingsFragment instanceof SettingsFragment
+                && settingsFragment.isVisible()
+                && ((SettingsFragment) settingsFragment).onBackPressed()) {
+            return;
+        }
         // Back from History or Settings returns to Survey rather than leaving the app —
         // the behaviour a tab bar implies.
         if (bottomNavigation.getSelectedItemId() != R.id.nav_survey) {

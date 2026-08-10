@@ -100,6 +100,7 @@
     <string name="tab_survey">Survey</string>
     <string name="tab_history">History</string>
     <string name="tab_settings">Settings</string>
+    <string name="nav_back">Back</string>
 
     <!-- An empty screen is an invitation to act, not a dead end. -->
     <string name="history_empty">No surveys yet. Your recorded drives will appear here.</string>
