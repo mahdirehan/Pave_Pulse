@@ -12,20 +12,22 @@ import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.camera.view.PreviewView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.fragment.app.Fragment;
-import androidx.fragment.app.FragmentTransaction;
+import androidx.fragment.app.FragmentManager;
 
 import com.example.vianovaandroid.data.Survey;
 import com.example.vianovaandroid.data.SurveyDatabase;
 import com.example.vianovaandroid.detection.DetectionMetadata;
 import com.example.vianovaandroid.survey.SurveyManager;
 import com.example.vianovaandroid.survey.SurveyPersistence;
-import com.example.vianovaandroid.ui.home.HomeFragment;
+import com.example.vianovaandroid.ui.history.HistoryFragment;
+import com.example.vianovaandroid.ui.settings.SettingsFragment;
 import com.example.vianovaandroid.ui.survey.ActiveSurveyFragment;
+import com.example.vianovaandroid.ui.survey.SurveyFragment;
 import com.example.vianovaandroid.worker.VideoOverlayWorker;
+import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 
@@ -51,12 +53,15 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * MainActivityNew - Fragment-based main activity for Paveagent.
- * Hosts HomeFragment, ActiveSurveyFragment, and other screens.
- * Matches the React App navigation pattern.
+ * Fragment-based main activity for Paveagent.
+ *
+ * Owns the persistent bottom navigation bar and hosts the three tab fragments —
+ * Survey, History, Settings — swapped with show/hide so each tab keeps its state
+ * and scroll position. ActiveSurveyFragment is stacked full-screen on top with the
+ * bar hidden: there is nowhere else to go mid-drive.
  */
-public class MainActivity extends AppCompatActivity 
-        implements HomeFragment.HomeNavigationListener, 
+public class MainActivity extends AppCompatActivity
+        implements SurveyFragment.SurveyNavigationListener,
                    ActiveSurveyFragment.ActiveSurveyListener {
 
     private static final String TAG = "MainActivity";
@@ -86,12 +91,16 @@ public class MainActivity extends AppCompatActivity
         Manifest.permission.RECORD_AUDIO
     };
 
-    // UI Elements
-    private PreviewView globalCameraPreview;
+    private static final String TAG_SURVEY = "survey";
+    private static final String TAG_HISTORY = "history";
+    private static final String TAG_SETTINGS = "settings";
+    private static final String TAG_ACTIVE = "active_survey";
 
-    // Current fragment tracking
-    private Fragment currentFragment;
-    private String currentFragmentTag;
+    private BottomNavigationView bottomNavigation;
+    private Fragment surveyFragment;
+    private Fragment historyFragment;
+    private Fragment settingsFragment;
+    private Fragment activeTabFragment;
 
     // Database executor
     private ExecutorService databaseExecutor;
@@ -101,19 +110,27 @@ public class MainActivity extends AppCompatActivity
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
-        // Initialize views
-        globalCameraPreview = findViewById(R.id.globalCameraPreview);
-        
-        // Initialize database executor
+        bottomNavigation = findViewById(R.id.bottomNavigation);
+        bottomNavigation.setOnItemSelectedListener(item -> {
+            int id = item.getItemId();
+            if (id == R.id.nav_survey) {
+                showTab(surveyFragment);
+            } else if (id == R.id.nav_history) {
+                showTab(historyFragment);
+            } else if (id == R.id.nav_settings) {
+                showTab(settingsFragment);
+            }
+            return true;
+        });
+
         databaseExecutor = Executors.newSingleThreadExecutor();
-        
-        // Check permissions
+
         if (hasPermissions()) {
-            showHomeFragment();
+            setUpTabs();
         } else {
             requestPermissions();
         }
-        }
+    }
 
     // ==================== Permission Handling ====================
 
@@ -179,7 +196,7 @@ public class MainActivity extends AppCompatActivity
             }
 
             if (hardRequiredGranted) {
-                showHomeFragment();
+                setUpTabs();
             } else {
                 showPermissionDeniedDialog();
             }
@@ -205,74 +222,75 @@ public class MainActivity extends AppCompatActivity
 
     // ==================== Fragment Navigation ====================
 
-    private void showFragment(Fragment fragment, String tag, boolean addToBackStack) {
-        FragmentTransaction transaction = getSupportFragmentManager().beginTransaction();
-        
-        // Animation
-        transaction.setCustomAnimations(
-            android.R.anim.fade_in,
-            android.R.anim.fade_out,
-            android.R.anim.fade_in,
-            android.R.anim.fade_out
-        );
-        
-        transaction.replace(R.id.fragmentContainer, fragment, tag);
-        
-        if (addToBackStack) {
-            transaction.addToBackStack(tag);
-                    }
-        
-        transaction.commit();
-        
-        currentFragment = fragment;
-        currentFragmentTag = tag;
+    /** Builds the three tab fragments once and shows Survey. Idempotent. */
+    private void setUpTabs() {
+        FragmentManager fm = getSupportFragmentManager();
+        if (fm.findFragmentByTag(TAG_SURVEY) != null) {
+            return;
+        }
+
+        SurveyFragment survey = SurveyFragment.newInstance();
+        survey.setNavigationListener(this);
+        surveyFragment = survey;
+        historyFragment = HistoryFragment.newInstance();
+        settingsFragment = SettingsFragment.newInstance();
+
+        fm.beginTransaction()
+                .add(R.id.fragmentContainer, settingsFragment, TAG_SETTINGS).hide(settingsFragment)
+                .add(R.id.fragmentContainer, historyFragment, TAG_HISTORY).hide(historyFragment)
+                .add(R.id.fragmentContainer, surveyFragment, TAG_SURVEY)
+                .commitNow();
+
+        activeTabFragment = surveyFragment;
+        bottomNavigation.setSelectedItemId(R.id.nav_survey);
     }
 
-    private void showHomeFragment() {
-        HomeFragment homeFragment = HomeFragment.newInstance();
-        homeFragment.setNavigationListener(this);
-        showFragment(homeFragment, "home", false);
-                
-        // Hide camera preview
-        globalCameraPreview.setVisibility(View.GONE);
+    /** Switches tabs with show/hide so scroll position and state survive. */
+    private void showTab(Fragment target) {
+        if (target == null || target == activeTabFragment) {
+            return;
+        }
+        getSupportFragmentManager().beginTransaction()
+                .hide(activeTabFragment)
+                .show(target)
+                .commitNow();
+        activeTabFragment = target;
     }
 
-    private void showActiveSurveyFragment(String surveyName) {
-        ActiveSurveyFragment surveyFragment = ActiveSurveyFragment.newInstance(surveyName, "IRI");
-        surveyFragment.setListener(this);
-        showFragment(surveyFragment, "active_survey", true);
-        
-        // Camera preview is handled by the fragment itself
+    /** Programmatic tab selection. Used by SurveyFragment's "View surveys" button. */
+    public void selectTab(int menuItemId) {
+        bottomNavigation.setSelectedItemId(menuItemId);
     }
 
-    // ==================== HomeFragment.HomeNavigationListener ====================
+    /** Full-screen survey. The bar is hidden — there is nowhere else to go mid-drive. */
+    public void showActiveSurvey(String surveyName) {
+        ActiveSurveyFragment fragment = ActiveSurveyFragment.newInstance(surveyName, "IRI");
+        fragment.setListener(this);
+        bottomNavigation.setVisibility(View.GONE);
+        getSupportFragmentManager().beginTransaction()
+                .setCustomAnimations(android.R.anim.fade_in, android.R.anim.fade_out,
+                        android.R.anim.fade_in, android.R.anim.fade_out)
+                .add(R.id.fragmentContainer, fragment, TAG_ACTIVE)
+                .addToBackStack(TAG_ACTIVE)
+                .commit();
+    }
+
+    /** Tears down the active survey and restores the bar. */
+    private void dismissActiveSurvey() {
+        getSupportFragmentManager().popBackStackImmediate();
+        bottomNavigation.setVisibility(View.VISIBLE);
+    }
+
+    private Fragment activeSurveyFragment() {
+        return getSupportFragmentManager().findFragmentByTag(TAG_ACTIVE);
+    }
+
+    // ==================== SurveyFragment.SurveyNavigationListener ====================
 
     @Override
     public void onStartSurveyClicked(String surveyName) {
         Log.d(TAG, "Starting survey: " + surveyName);
-        showActiveSurveyFragment(surveyName);
-    }
-
-    @Override
-    public void onViewSurveysClicked() {
-        // Navigate to Survey History
-        Intent intent = new Intent(this, SurveyHistoryActivity.class);
-            startActivity(intent);
-    }
-
-    @Override
-    public void onNavigationItemSelected(int itemId) {
-        if (itemId == R.id.nav_home) {
-            // Already on home
-        } else if (itemId == R.id.nav_uploads) {
-            // Navigate to uploads/survey history
-        Intent intent = new Intent(this, SurveyHistoryActivity.class);
-        startActivity(intent);
-        } else if (itemId == R.id.nav_settings) {
-            // Navigate to settings
-            Intent intent = new Intent(this, SettingsActivity.class);
-                startActivity(intent);
-        }
+        showActiveSurvey(surveyName);
     }
 
     // ==================== ActiveSurveyFragment.ActiveSurveyListener ====================
@@ -288,8 +306,7 @@ public class MainActivity extends AppCompatActivity
             @Override
     public void onSurveyCancelled() {
         Log.d(TAG, "Survey cancelled");
-        getSupportFragmentManager().popBackStack();
-        showHomeFragment();
+        dismissActiveSurvey();
     }
 
     private void showSurveyCompletionDialog(SurveyManager.SurveyResult result) {
@@ -312,14 +329,12 @@ public class MainActivity extends AppCompatActivity
             .setMessage(message)
             .setPositiveButton("Save & Upload Later", (dialog, which) -> {
                 saveSurvey(result);
-                getSupportFragmentManager().popBackStack();
-                showHomeFragment();
+                dismissActiveSurvey();
                 Toast.makeText(this, "Survey saved successfully", Toast.LENGTH_SHORT).show();
             })
             .setNegativeButton("Discard", (dialog, which) -> {
                 SurveyPersistence.discardSurvey(this, result.surveyId);
-                getSupportFragmentManager().popBackStack();
-                showHomeFragment();
+                dismissActiveSurvey();
                 Toast.makeText(this, "Survey discarded", Toast.LENGTH_SHORT).show();
             })
             .setCancelable(false)
@@ -344,23 +359,23 @@ public class MainActivity extends AppCompatActivity
 
     @Override
     public void onBackPressed() {
-        if (getSupportFragmentManager().getBackStackEntryCount() > 0) {
-            // If recording, confirm before going back
-            if (currentFragment instanceof ActiveSurveyFragment) {
-                new AlertDialog.Builder(this)
-                    .setTitle("Stop Recording?")
-                    .setMessage("Are you sure you want to stop the current survey?")
-                    .setPositiveButton("Stop", (dialog, which) -> {
-                        SurveyManager.getInstance(this).stopSurvey();
-                    })
-                    .setNegativeButton("Continue Recording", null)
-                    .show();
-        } else {
-                getSupportFragmentManager().popBackStack();
-            }
-                    } else {
-            super.onBackPressed();
+        if (activeSurveyFragment() != null) {
+            new AlertDialog.Builder(this)
+                .setTitle("Stop survey?")
+                .setMessage("The drive so far will be saved.")
+                .setPositiveButton("Stop survey",
+                        (dialog, which) -> SurveyManager.getInstance(this).stopSurvey())
+                .setNegativeButton("Keep recording", null)
+                .show();
+            return;
         }
+        // Back from History or Settings returns to Survey rather than leaving the app —
+        // the behaviour a tab bar implies.
+        if (bottomNavigation.getSelectedItemId() != R.id.nav_survey) {
+            bottomNavigation.setSelectedItemId(R.id.nav_survey);
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override

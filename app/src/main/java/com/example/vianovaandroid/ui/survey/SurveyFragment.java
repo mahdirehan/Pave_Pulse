@@ -1,7 +1,6 @@
-package com.example.vianovaandroid.ui.home;
+package com.example.vianovaandroid.ui.survey;
 
 import android.app.AlertDialog;
-import android.content.Intent;
 import android.os.Bundle;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -13,13 +12,10 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
 
+import com.example.vianovaandroid.MainActivity;
 import com.example.vianovaandroid.R;
-import com.example.vianovaandroid.SettingsActivity;
 import com.example.vianovaandroid.survey.RecentSurveyNamesStore;
 import com.example.vianovaandroid.survey.SurveyCatalog;
-import com.example.vianovaandroid.survey.SurveyStorageTips;
-import com.google.android.material.appbar.MaterialToolbar;
-import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.textfield.TextInputEditText;
@@ -30,10 +26,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * HomeFragment - Dashboard screen matching the React App design.
- * Shows survey statistics and provides navigation to start new surveys.
+ * SurveyFragment - Dashboard screen and the first of the three tabs.
+ * Shows survey statistics and starts new surveys.
  */
-public class HomeFragment extends Fragment {
+public class SurveyFragment extends Fragment {
 
     // UI Elements
     private TextView textTotalSurveys;
@@ -42,30 +38,26 @@ public class HomeFragment extends Fragment {
     private MaterialButton buttonViewSurveys;
     private MaterialCardView cardTotalSurveys;
     private MaterialCardView cardUploaded;
-    private BottomNavigationView bottomNavigation;
-    private MaterialToolbar toolbar;
 
     // Database
     private ExecutorService databaseExecutor;
 
     // Listener for navigation events
-    public interface HomeNavigationListener {
+    public interface SurveyNavigationListener {
         void onStartSurveyClicked(String surveyName);
-        void onViewSurveysClicked();
-        void onNavigationItemSelected(int itemId);
     }
 
-    private HomeNavigationListener navigationListener;
+    private SurveyNavigationListener navigationListener;
 
-    public HomeFragment() {
+    public SurveyFragment() {
         // Required empty public constructor
     }
 
-    public static HomeFragment newInstance() {
-        return new HomeFragment();
+    public static SurveyFragment newInstance() {
+        return new SurveyFragment();
     }
 
-    public void setNavigationListener(HomeNavigationListener listener) {
+    public void setNavigationListener(SurveyNavigationListener listener) {
         this.navigationListener = listener;
     }
 
@@ -98,37 +90,24 @@ public class HomeFragment extends Fragment {
         buttonViewSurveys = view.findViewById(R.id.buttonViewSurveys);
         cardTotalSurveys = view.findViewById(R.id.cardTotalSurveys);
         cardUploaded = view.findViewById(R.id.cardUploaded);
-        bottomNavigation = view.findViewById(R.id.bottomNavigation);
-        toolbar = view.findViewById(R.id.toolbar);
     }
 
     private void setupClickListeners() {
-        toolbar.setNavigationOnClickListener(this::showHomeMenu);
-
         // Start Survey Button
         buttonStartSurvey.setOnClickListener(v -> showNewSurveyDialog());
 
-        // View Surveys Button
-        buttonViewSurveys.setOnClickListener(v -> {
-            if (navigationListener != null) {
-                navigationListener.onViewSurveysClicked();
-            }
-        });
-
-        // Bottom Navigation
-        bottomNavigation.setOnItemSelectedListener(item -> {
-            if (navigationListener != null) {
-                navigationListener.onNavigationItemSelected(item.getItemId());
-            }
-            return true;
-        });
+        // "View surveys" is the same destination as the History tab, so it selects
+        // the tab rather than opening a second copy of the screen.
+        buttonViewSurveys.setOnClickListener(v -> showHistoryTab());
 
         // Card click listeners (optional - for visual feedback)
-        cardTotalSurveys.setOnClickListener(v -> {
-            if (navigationListener != null) {
-                navigationListener.onViewSurveysClicked();
-            }
-        });
+        cardTotalSurveys.setOnClickListener(v -> showHistoryTab());
+    }
+
+    private void showHistoryTab() {
+        if (getActivity() instanceof MainActivity) {
+            ((MainActivity) getActivity()).selectTab(R.id.nav_history);
+        }
     }
 
     /**
@@ -208,48 +187,6 @@ public class HomeFragment extends Fragment {
             return true;
         });
         menu.show();
-    }
-
-    private void showHomeMenu(@NonNull View anchor) {
-        PopupMenu menu = new PopupMenu(requireContext(), anchor);
-        menu.inflate(R.menu.home_overflow_menu);
-        menu.setOnMenuItemClickListener(item -> {
-            int id = item.getItemId();
-            if (id == R.id.action_help) {
-                showStorageTipsHelp();
-                return true;
-            }
-            if (id == R.id.action_settings) {
-                startActivity(new Intent(requireContext(), SettingsActivity.class));
-                return true;
-            }
-            return false;
-        });
-        menu.show();
-    }
-
-    private void showStorageTipsHelp() {
-        if (!isAdded()) {
-            return;
-        }
-
-        databaseExecutor.execute(() -> {
-            long freeBytes = SurveyStorageTips.getAvailableBytes(requireContext());
-            SurveyStorageTips.StorageEstimate estimate =
-                    SurveyStorageTips.estimateStorageNeeds(requireContext());
-            CharSequence message = SurveyStorageTips.buildTipsMessage(
-                    requireContext(), freeBytes, estimate);
-
-            if (getActivity() == null) {
-                return;
-            }
-
-            getActivity().runOnUiThread(() -> {
-                if (isAdded()) {
-                    SurveyStorageTips.showTipsDialog(requireContext(), message);
-                }
-            });
-        });
     }
 
     /**
