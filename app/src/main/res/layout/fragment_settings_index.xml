@@ -14,10 +14,25 @@
         app:title="@string/tab_settings"
         app:titleTextColor="@color/white" />
 
-    <LinearLayout
-        android:id="@+id/settingsIndexList"
+    <!-- Sub-screens are added into this container by the child fragment manager, so
+         back returns to the index rather than leaving the Settings tab. -->
+    <FrameLayout
+        android:id="@+id/settingsSubScreenContainer"
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:orientation="vertical" />
+        android:layout_height="match_parent">
+
+        <ScrollView
+            android:layout_width="match_parent"
+            android:layout_height="match_parent">
+
+            <LinearLayout
+                android:id="@+id/settingsIndexList"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+
+        </ScrollView>
+
+    </FrameLayout>
 
 </LinearLayout>
