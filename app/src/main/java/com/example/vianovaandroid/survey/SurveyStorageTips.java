@@ -1,5 +1,7 @@
 package com.example.vianovaandroid.survey;
 
+import com.example.vianovaandroid.settings.SettingsKeys;
+
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -67,10 +69,10 @@ public final class SurveyStorageTips {
     @NonNull
     public static StorageEstimate estimateStorageNeeds(@NonNull Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_SURVEY_SETTINGS, Context.MODE_PRIVATE);
-        float captureInterval = prefs.getFloat(SettingsActivity.KEY_CAPTURE_INTERVAL, 5.0f);
-        boolean imageCaptureEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_IMAGE_CAPTURE, true);
-        boolean videoEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_VIDEO, true);
-        boolean detectionEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_DETECTION, true);
+        float captureInterval = prefs.getFloat(SettingsKeys.KEY_CAPTURE_INTERVAL, 5.0f);
+        boolean imageCaptureEnabled = prefs.getBoolean(SettingsKeys.KEY_ENABLE_IMAGE_CAPTURE, true);
+        boolean videoEnabled = prefs.getBoolean(SettingsKeys.KEY_ENABLE_VIDEO, true);
+        boolean detectionEnabled = prefs.getBoolean(SettingsKeys.KEY_ENABLE_DETECTION, true);
 
         int estimatedImages = (int) (ESTIMATED_DISTANCE_KM * 1000 / captureInterval);
         long imageBytes = imageCaptureEnabled ? estimatedImages * ESTIMATED_IMAGE_SIZE_BYTES : 0;

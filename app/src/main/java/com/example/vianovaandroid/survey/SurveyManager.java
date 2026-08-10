@@ -1,5 +1,7 @@
 package com.example.vianovaandroid.survey;
 
+import com.example.vianovaandroid.settings.SettingsKeys;
+
 import android.Manifest;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -113,17 +115,17 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     // segmentation. PCI keeps its own interval and only checkAndTriggerImageCapture reads it.
     private boolean pciMode = false;
     /** User-configured PCI spacing in metres. */
-    private float pciIntervalMeters = SettingsActivity.DEFAULT_PCI_CAPTURE_INTERVAL;
+    private float pciIntervalMeters = SettingsKeys.DEFAULT_PCI_CAPTURE_INTERVAL;
     /**
      * Spacing actually in force. Captures are serial, so the tightest achievable spacing is
      * speed x shutter latency; when the configured interval is below that we widen rather than
      * drop triggers, which keeps coverage uniform instead of stuttering.
      */
-    private volatile float pciEffectiveIntervalMeters = SettingsActivity.DEFAULT_PCI_CAPTURE_INTERVAL;
+    private volatile float pciEffectiveIntervalMeters = SettingsKeys.DEFAULT_PCI_CAPTURE_INTERVAL;
     /** Smoothed shutter-to-file latency reported by the fragment. 0 until the first capture. */
     private volatile double pciCaptureLatencyMs = 0.0;
     private static final float PCI_PACE_SAFETY = 1.2f;   // absorbs 1-2 Hz GPS quantisation
-    private float pciMountHeightM = SettingsActivity.DEFAULT_PCI_MOUNT_HEIGHT_M;
+    private float pciMountHeightM = SettingsKeys.DEFAULT_PCI_MOUNT_HEIGHT_M;
     private int pciRecordsWritten = 0;
     private int pciSkippedTriggers = 0;
     @Nullable private String pciImageResolution = null;
@@ -576,13 +578,13 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         this.captureIntervalMeters = surveyPrefs.getFloat(KEY_CAPTURE_INTERVAL, DEFAULT_CAPTURE_INTERVAL);
 
         // PCI capture mode - separate interval, own counters, mount metadata.
-        this.pciMode = surveyPrefs.getBoolean(SettingsActivity.KEY_PCI_MODE, false);
+        this.pciMode = surveyPrefs.getBoolean(SettingsKeys.KEY_PCI_MODE, false);
         this.pciIntervalMeters = surveyPrefs.getFloat(
-                SettingsActivity.KEY_PCI_CAPTURE_INTERVAL,
-                SettingsActivity.DEFAULT_PCI_CAPTURE_INTERVAL);
+                SettingsKeys.KEY_PCI_CAPTURE_INTERVAL,
+                SettingsKeys.DEFAULT_PCI_CAPTURE_INTERVAL);
         this.pciMountHeightM = surveyPrefs.getFloat(
-                SettingsActivity.KEY_PCI_MOUNT_HEIGHT_M,
-                SettingsActivity.DEFAULT_PCI_MOUNT_HEIGHT_M);
+                SettingsKeys.KEY_PCI_MOUNT_HEIGHT_M,
+                SettingsKeys.DEFAULT_PCI_MOUNT_HEIGHT_M);
         this.pciEffectiveIntervalMeters = pciIntervalMeters;
         this.pciCaptureLatencyMs = 0.0;
         this.pciRecordsWritten = 0;
@@ -606,13 +608,13 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         this.maxSpeedKmh = surveyPrefs.getFloat("speed_max_kmh", 100f);
 
         this.autoPauseEnabled = surveyPrefs.getBoolean(
-                SettingsActivity.KEY_AUTO_PAUSE_ENABLED, true);
+                SettingsKeys.KEY_AUTO_PAUSE_ENABLED, true);
         this.autoPauseDwellSeconds = surveyPrefs.getInt(
-                SettingsActivity.KEY_AUTO_PAUSE_DWELL_SECONDS,
-                SettingsActivity.DEFAULT_AUTO_PAUSE_DWELL_SECONDS);
+                SettingsKeys.KEY_AUTO_PAUSE_DWELL_SECONDS,
+                SettingsKeys.DEFAULT_AUTO_PAUSE_DWELL_SECONDS);
         this.autoPauseResumeSpeedKmh = surveyPrefs.getFloat(
-                SettingsActivity.KEY_AUTO_PAUSE_RESUME_SPEED_KMH,
-                SettingsActivity.DEFAULT_AUTO_PAUSE_RESUME_SPEED_KMH);
+                SettingsKeys.KEY_AUTO_PAUSE_RESUME_SPEED_KMH,
+                SettingsKeys.DEFAULT_AUTO_PAUSE_RESUME_SPEED_KMH);
         
         // Load IRI Calibration Settings (LCMS alignment)
         this.noiseThreshold = surveyPrefs.getFloat("noise_threshold", 0.10f);
