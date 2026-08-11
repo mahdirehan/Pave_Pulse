@@ -1,7 +1,9 @@
 package com.example.vianovaandroid.ui.history;
 
+import android.app.Activity;
 import android.app.ProgressDialog;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -75,6 +77,10 @@ public class HistoryFragment extends Fragment {
     private SupabaseClient supabaseClient;
 
     private final ExecutorService videoExportExecutor = Executors.newSingleThreadExecutor();
+
+    // markUploaded() patches summary.json/metadata.json and updates Room, neither of which may
+    // run on the UI thread -- Room throws outright.
+    private final ExecutorService uploadStatusExecutor = Executors.newSingleThreadExecutor();
 
     public static HistoryFragment newInstance() {
         return new HistoryFragment();
@@ -285,24 +291,33 @@ public class HistoryFragment extends Fragment {
             @Override
             public void onSuccess(JSONObject result) {
                 if (getActivity() == null) return;
-                requireActivity().runOnUiThread(() -> {
-                    if (!isAdded()) return;
-                    try {
-                        int supabaseId = result != null ? result.optInt("id", -1) : -1;
-                        if (supabaseId > 0) {
-                            SurveyCatalog.markUploaded(
-                                    requireContext(),
-                                    survey.getSurveyId(),
-                                    supabaseId);
+                final int supabaseId = result != null ? result.optInt("id", -1) : -1;
+                // Application context: the write outlives the fragment if it is torn down mid-upload.
+                final Context appContext = requireContext().getApplicationContext();
+
+                uploadStatusExecutor.execute(() -> {
+                    boolean persisted = true;
+                    if (supabaseId > 0) {
+                        try {
+                            SurveyCatalog.markUploaded(appContext, survey.getSurveyId(), supabaseId);
+                        } catch (Exception e) {
+                            Log.e(TAG, "Failed to persist upload status", e);
+                            persisted = false;
                         }
+                    }
+
+                    final boolean statusSaved = persisted;
+                    Activity activity = getActivity();
+                    if (activity == null) return;
+                    activity.runOnUiThread(() -> {
+                        if (!isAdded()) return;
                         updateSurveyUploadState(survey.getSurveyId(), supabaseId);
                         Toast.makeText(requireContext(),
-                                "Survey uploaded successfully", Toast.LENGTH_SHORT).show();
-                    } catch (Exception e) {
-                        Log.e(TAG, "Failed to persist upload status", e);
-                        Toast.makeText(requireContext(),
-                                "Uploaded, but failed to save local status", Toast.LENGTH_SHORT).show();
-                    }
+                                statusSaved
+                                        ? "Survey uploaded successfully"
+                                        : "Uploaded, but failed to save local status",
+                                Toast.LENGTH_SHORT).show();
+                    });
                 });
             }
 
@@ -888,5 +903,6 @@ public class HistoryFragment extends Fragment {
     public void onDestroy() {
         super.onDestroy();
         videoExportExecutor.shutdown();
+        uploadStatusExecutor.shutdown();
     }
 }
