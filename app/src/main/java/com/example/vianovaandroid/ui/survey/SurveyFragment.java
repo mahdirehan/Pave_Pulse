@@ -16,6 +16,7 @@ import com.example.vianovaandroid.MainActivity;
 import com.example.vianovaandroid.R;
 import com.example.vianovaandroid.survey.RecentSurveyNamesStore;
 import com.example.vianovaandroid.survey.SurveyCatalog;
+import com.example.vianovaandroid.survey.SurveyNumberStore;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.textfield.TextInputEditText;
@@ -140,6 +141,13 @@ public class SurveyFragment extends Fragment {
         TextInputLayout surveyNameLayout = dialogView.findViewById(R.id.surveyNameLayout);
         TextInputEditText surveyNameInput = dialogView.findViewById(R.id.surveyNameInput);
 
+        // Pre-fill with the next sequential number so the common case is "hit Start". peekNext
+        // rather than allocate: cancelling the dialog must not burn a number.
+        String suggestedName = SurveyNumberStore.format(
+                SurveyNumberStore.peekNext(requireContext()));
+        surveyNameInput.setText(suggestedName);
+        surveyNameInput.setSelection(suggestedName.length());
+
         if (recentNames.isEmpty()) {
             surveyNameLayout.setEndIconVisible(false);
         } else {
@@ -161,10 +169,14 @@ public class SurveyFragment extends Fragment {
                     ? ""
                     : surveyNameInput.getText().toString().trim();
             if (surveyName.isEmpty()) {
-                surveyName = "Survey " + System.currentTimeMillis();
+                surveyName = suggestedName;
             }
 
-            RecentSurveyNamesStore.addRecentName(requireContext(), surveyName);
+            // The auto-numbered name is never a "recent name" worth offering again -- it would
+            // push the user's real road names out of a list that only holds five.
+            if (!surveyName.equals(suggestedName)) {
+                RecentSurveyNamesStore.addRecentName(requireContext(), surveyName);
+            }
 
             if (navigationListener != null) {
                 navigationListener.onStartSurveyClicked(surveyName);

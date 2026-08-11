@@ -326,8 +326,10 @@ public class HistoryFragment extends Fragment {
                 if (getActivity() == null) return;
                 requireActivity().runOnUiThread(() -> {
                     if (!isAdded()) return;
+                    // LONG: a partial-image failure reports which files were lost, and the
+                    // survey stays un-marked so the retry can pick it up.
                     Toast.makeText(requireContext(),
-                        "Upload failed: " + error, Toast.LENGTH_SHORT).show();
+                        "Upload failed: " + error, Toast.LENGTH_LONG).show();
                 });
             }
         });

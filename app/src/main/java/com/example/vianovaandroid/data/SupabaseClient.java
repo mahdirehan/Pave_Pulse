@@ -4,6 +4,7 @@ import com.example.vianovaandroid.survey.SurveyJsonlMerger;
 
 import android.content.Context;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -30,6 +31,7 @@ import java.io.FileReader;
 import java.io.IOException;
 import java.io.File;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -131,11 +133,34 @@ public class SupabaseClient {
         double maxSpeed;
         double maxVerticalAcceleration;
         double maxHorizontalAcceleration;
+        double averageVerticalAcceleration;
+        double averageHorizontalAcceleration;
         // Null when neither the live object nor metadata.json knows the value, in which case
         // the column is left out of the payload rather than sent as null.
         String startTimeIso;
         String endTimeIso;
         Integer durationSeconds;
+        // Roll-ups that only metadata.json carries -- SurveyData has no IRI or interval getters.
+        Integer surveyNumber;
+        Integer intervalsCount;
+        Integer dataPoints;
+        Double averageIri;
+        Double maxIri;
+    }
+
+    /** Reads a numeric key, returning null rather than 0 when it is absent or JSON null. */
+    @Nullable
+    private static Double optDoubleOrNull(@NonNull JSONObject source, @NonNull String key) {
+        if (!source.has(key) || source.isNull(key)) return null;
+        double value = source.optDouble(key, Double.NaN);
+        return Double.isNaN(value) || Double.isInfinite(value) ? null : value;
+    }
+
+    /** Reads an int key, returning null rather than 0 when it is absent or JSON null. */
+    @Nullable
+    private static Integer optIntOrNull(@NonNull JSONObject source, @NonNull String key) {
+        if (!source.has(key) || source.isNull(key)) return null;
+        return source.optInt(key);
     }
 
     /** False while BACKEND_API_URL is still the localhost placeholder, which no device can reach. */
@@ -159,6 +184,59 @@ public class SupabaseClient {
     private static void putIfPresent(@NonNull JSONObject target, @NonNull String key,
                                      @Nullable Object value) throws JSONException {
         if (value != null) target.put(key, value);
+    }
+
+    /**
+     * Write the flat summary columns shared by both upload paths.
+     *
+     * <p>These are genuine {@code survey} columns, not JSON blobs. The accelerations used to go
+     * only into {@code sensor_data} -- accurate when that comment was written, but the table has
+     * had the four columns for a while and readers of the flat schema saw nulls.
+     */
+    private static void putSummaryColumns(@NonNull JSONObject jsonData,
+                                          @NonNull SurveyTelemetry telemetry,
+                                          @Nullable String deviceId) throws JSONException {
+        putIfPresent(jsonData, "survey_number", telemetry.surveyNumber);
+        putIfPresent(jsonData, "start_time", telemetry.startTimeIso);
+        putIfPresent(jsonData, "end_time", telemetry.endTimeIso);
+        putIfPresent(jsonData, "duration_seconds", telemetry.durationSeconds);
+        putIfPresent(jsonData, "intervals_count", telemetry.intervalsCount);
+        putIfPresent(jsonData, "data_points", telemetry.dataPoints);
+        putIfPresent(jsonData, "average_iri", telemetry.averageIri);
+        putIfPresent(jsonData, "max_iri", telemetry.maxIri);
+        jsonData.put("average_vertical_acceleration", telemetry.averageVerticalAcceleration);
+        jsonData.put("average_horizontal_acceleration", telemetry.averageHorizontalAcceleration);
+        jsonData.put("max_vertical_acceleration", telemetry.maxVerticalAcceleration);
+        jsonData.put("max_horizontal_acceleration", telemetry.maxHorizontalAcceleration);
+        putIfPresent(jsonData, "device_id", deviceId);
+    }
+
+    /**
+     * Append an upload event to the survey's own log file.
+     *
+     * <p>Upload happens minutes or days after recording stopped, from a different screen, so the
+     * live {@link com.example.vianovaandroid.survey.SurveyLogger} is long closed. This reopens the
+     * file so the survey folder ends up holding the whole story -- recorded, then uploaded (or
+     * not) -- rather than half of it.
+     */
+    private void logToSurvey(@Nullable String surveyId, @NonNull String message) {
+        try {
+            com.example.vianovaandroid.survey.SurveyLogger.append(context, surveyId, message);
+        } catch (Exception e) {
+            Log.w(TAG, "Could not write to survey log", e);
+        }
+    }
+
+    /** Stable per-install id, also mirrored into {@code meta_data.device_id}. */
+    @Nullable
+    private String resolveDeviceId() {
+        try {
+            return android.provider.Settings.Secure.getString(
+                    context.getContentResolver(), android.provider.Settings.Secure.ANDROID_ID);
+        } catch (Exception e) {
+            Log.w(TAG, "Could not read ANDROID_ID", e);
+            return null;
+        }
     }
 
     /**
@@ -194,6 +272,27 @@ public class SupabaseClient {
             telemetry.durationSeconds = metadataDuration > 0 ? metadataDuration : null;
         }
 
+        // Roll-ups the recorder already computed. These were reaching Supabase only inside
+        // json_metadata, leaving intervals_count/average_iri/max_iri/data_points at their column
+        // defaults, so every mobile survey read as empty to anything querying the flat columns.
+        // The device-local sequence number, so a survey can be referred to as "43" end to end.
+        telemetry.surveyNumber = optIntOrNull(expandedMetadata, "surveyNumber");
+        telemetry.intervalsCount = optIntOrNull(expandedMetadata, "intervalCount");
+        telemetry.dataPoints = optIntOrNull(expandedMetadata, "dataPoints");
+        telemetry.averageIri = optDoubleOrNull(expandedMetadata, "averageIRI");
+        telemetry.maxIri = optDoubleOrNull(expandedMetadata, "maxIRI");
+
+        telemetry.averageVerticalAcceleration = surveyData.getAverageVerticalAcceleration();
+        telemetry.averageHorizontalAcceleration = surveyData.getAverageHorizontalAcceleration();
+        if (telemetry.averageVerticalAcceleration == 0) {
+            Double fallback = optDoubleOrNull(expandedMetadata, "averageVerticalAccelerationMss");
+            if (fallback != null) telemetry.averageVerticalAcceleration = fallback;
+        }
+        if (telemetry.averageHorizontalAcceleration == 0) {
+            Double fallback = optDoubleOrNull(expandedMetadata, "averageHorizontalAccelerationMss");
+            if (fallback != null) telemetry.averageHorizontalAcceleration = fallback;
+        }
+
         for (GpsPoint point : surveyData.getGpsPath()) {
             try {
                 JSONObject pointObj = new JSONObject();
@@ -225,6 +324,11 @@ public class SupabaseClient {
         JSONArray intervals = expandedMetadata.optJSONArray("intervals");
         if (intervals == null || intervals.length() == 0) {
             return telemetry;
+        }
+        // intervalCount is written by SurveyPersistence, but a survey rehydrated by the JSONL
+        // merger may only have the array; trust the array when the count is missing.
+        if (telemetry.intervalsCount == null) {
+            telemetry.intervalsCount = intervals.length();
         }
 
         // Only backfill series the live object did not supply, so a fresh upload keeps its
@@ -371,34 +475,29 @@ public class SupabaseClient {
             jsonData.put("average_speed", surveyData.getAverageSpeed());
             jsonData.put("max_speed", telemetry.maxSpeed);
             jsonData.put("distance_km", surveyData.getTotalDistance());
-            putIfPresent(jsonData, "start_time", telemetry.startTimeIso);
-            putIfPresent(jsonData, "end_time", telemetry.endTimeIso);
-            putIfPresent(jsonData, "duration_seconds", telemetry.durationSeconds);
 
-            // Populate sensor_data for fields not in main columns
+            String deviceId = resolveDeviceId();
+            putSummaryColumns(jsonData, telemetry, deviceId);
+
+            // sensor_data keeps mirroring the accelerations for consumers that already read it;
+            // putSummaryColumns writes the same four values to their real columns.
             JSONObject sensorData = new JSONObject();
-            sensorData.put("average_horizontal_acceleration", surveyData.getAverageHorizontalAcceleration());
-            sensorData.put("average_vertical_acceleration", surveyData.getAverageVerticalAcceleration());
+            sensorData.put("average_horizontal_acceleration", telemetry.averageHorizontalAcceleration);
+            sensorData.put("average_vertical_acceleration", telemetry.averageVerticalAcceleration);
             sensorData.put("max_horizontal_acceleration", telemetry.maxHorizontalAcceleration);
             sensorData.put("max_vertical_acceleration", telemetry.maxVerticalAcceleration);
             jsonData.put("sensor_data", sensorData);
-            
+
             // Explicitly set meta_data field with required structure
             JSONObject metaData = new JSONObject();
-            
+
             // Images cannot be listed yet: each entry needs the storage URL that only exists once
             // the file has uploaded. uploadSurveyImages(...) runs after this insert and patches the
             // finished list back in via updateSurveyMetaDataImages(...), so start empty.
             metaData.put("images", new JSONArray());
-            
+
             metaData.put("source", "mobile_app");
-            
-            // Device ID (using a persistent ID if available, or a generated one)
-            // Ideally should come from a DeviceUtils helper or similar
-            String deviceId = android.provider.Settings.Secure.getString(
-                context.getContentResolver(), 
-                android.provider.Settings.Secure.ANDROID_ID
-            );
+
             metaData.put("device_id", deviceId != null ? deviceId : "unknown_device");
             
             // The key is kept for consumers that expect it, but the interval blocks themselves go
@@ -450,6 +549,8 @@ public class SupabaseClient {
                 @Override
                 public void onFailure(@NonNull Call call, @NonNull IOException e) {
                     Log.e(TAG, "Upload failed", e);
+                    logToSurvey(surveyData.getSurveyId(),
+                            "UPLOAD failed to reach Supabase: " + e.getMessage());
                     mainHandler.post(() -> callback.onError("Upload failed: " + e.getMessage()));
                 }
 
@@ -466,27 +567,37 @@ public class SupabaseClient {
                                 int surveyDbId = Integer.parseInt(responseBody.trim());
                                 final JSONObject surveyRecord = new JSONObject();
                                 surveyRecord.put("id", surveyDbId);
+                                logToSurvey(surveyData.getSurveyId(),
+                                        "UPLOAD ok -- supabase survey id " + surveyDbId);
 
                                 // Trigger image upload
                                 File imagesDir = new File(context.getExternalFilesDir(null), "surveys/" + surveyData.getSurveyId() + "/images");
                                 uploadSurveyImages(surveyData.getSurveyId(), surveyDbId, imagesDir, new SupabaseCallback() {
                                     @Override
                                     public void onSuccess(JSONObject result) {
+                                        logToSurvey(surveyData.getSurveyId(), "IMAGES ok");
                                         mainHandler.post(() -> callback.onSuccess(surveyRecord));
                                     }
 
                                     @Override
                                     public void onError(String message) {
                                         Log.e(TAG, "Image upload failed: " + message);
+                                        logToSurvey(surveyData.getSurveyId(),
+                                                "IMAGES failed -- " + message);
                                         // Return success for survey upload even if images fail, but log it
                                         mainHandler.post(() -> callback.onSuccess(surveyRecord));
                                     }
                                 });
                             } catch (NumberFormatException | JSONException e) {
                                 Log.e(TAG, "Error parsing survey id from RPC response: " + responseBody, e);
+                                logToSurvey(surveyData.getSurveyId(),
+                                        "UPLOAD accepted but the id could not be parsed from: "
+                                                + responseBody);
                                 mainHandler.post(() -> callback.onSuccess(null));
                             }
                         } else {
+                            logToSurvey(surveyData.getSurveyId(), "UPLOAD rejected (HTTP "
+                                    + response.code() + ") -- " + responseBody);
                             mainHandler.post(() -> callback.onError("Upload failed: " + responseBody));
                         }
                     } catch (Exception e) {
@@ -538,14 +649,13 @@ public class SupabaseClient {
                 jsonData.put("average_speed", surveyData.getAverageSpeed());
                 jsonData.put("max_speed", telemetry.maxSpeed);
                 jsonData.put("distance_km", surveyData.getTotalDistance());
-                putIfPresent(jsonData, "start_time", telemetry.startTimeIso);
-                putIfPresent(jsonData, "end_time", telemetry.endTimeIso);
-                putIfPresent(jsonData, "duration_seconds", telemetry.durationSeconds);
+                String deviceId = resolveDeviceId();
+                putSummaryColumns(jsonData, telemetry, deviceId);
 
-                // Populate sensor_data for fields not in main columns
+                // Mirrored for existing sensor_data consumers; see uploadSurveyDataWithoutAuth.
                 JSONObject sensorData = new JSONObject();
-                sensorData.put("average_horizontal_acceleration", surveyData.getAverageHorizontalAcceleration());
-                sensorData.put("average_vertical_acceleration", surveyData.getAverageVerticalAcceleration());
+                sensorData.put("average_horizontal_acceleration", telemetry.averageHorizontalAcceleration);
+                sensorData.put("average_vertical_acceleration", telemetry.averageVerticalAcceleration);
                 sensorData.put("max_horizontal_acceleration", telemetry.maxHorizontalAcceleration);
                 sensorData.put("max_vertical_acceleration", telemetry.maxVerticalAcceleration);
                 jsonData.put("sensor_data", sensorData);
@@ -555,14 +665,9 @@ public class SupabaseClient {
 
                 // Patched in by updateSurveyMetaDataImages(...) once the files have uploaded.
                 metaData.put("images", new JSONArray());
-                
+
                 metaData.put("source", "mobile_app");
-                
-                // Device ID
-                String deviceId = android.provider.Settings.Secure.getString(
-                    context.getContentResolver(), 
-                    android.provider.Settings.Secure.ANDROID_ID
-                );
+
                 metaData.put("device_id", deviceId != null ? deviceId : "unknown_device");
                 
                 // Interval blocks go to json_metadata; see uploadSurveyDataWithoutAuth.
@@ -1429,7 +1534,40 @@ public class SupabaseClient {
         Log.d(TAG, "Found " + files.length + " images to upload for survey " + surveyId
                 + " (" + pciRecords.size() + " PCI records)");
         JSONArray uploadedImagesArray = new JSONArray();
-        uploadNextImage(files, 0, surveyId, surveyDbId, uploadedImagesArray, pciRecords, callback);
+        uploadNextImage(files, 0, surveyId, surveyDbId, uploadedImagesArray, pciRecords,
+                new ImageUploadTally(files.length), callback);
+    }
+
+    /**
+     * Running count of images that did not make it.
+     *
+     * <p>Each per-image failure used to be logged and skipped, and the survey still reported
+     * success -- so a dropped image left no trace outside logcat and the survey was marked
+     * uploaded anyway. The tally travels down the chain so the final callback can say what
+     * actually landed.
+     */
+    private static final class ImageUploadTally {
+        final int total;
+        int uploaded;
+        final List<String> failures = new ArrayList<>();
+
+        ImageUploadTally(int total) {
+            this.total = total;
+        }
+
+        void recordFailure(@NonNull String filename, @NonNull String reason) {
+            failures.add(filename + " (" + reason + ")");
+        }
+
+        boolean hasFailures() {
+            return !failures.isEmpty();
+        }
+
+        @NonNull
+        String summary() {
+            return uploaded + "/" + total + " images uploaded; failed: "
+                    + TextUtils.join(", ", failures);
+        }
     }
 
     /** Read {@code pci.jsonl} into a filename-keyed map. Empty when absent or unreadable. */
@@ -1460,10 +1598,28 @@ public class SupabaseClient {
     private void uploadNextImage(File[] files, int index, String surveyId, int surveyDbId,
                                  JSONArray uploadedImagesArray,
                                  Map<String, JSONObject> pciRecords,
+                                 ImageUploadTally tally,
                                  SupabaseCallback callback) {
         if (index >= files.length) {
-            // All images processed, update metadata
-            updateSurveyMetaDataImages(surveyDbId, uploadedImagesArray, callback);
+            // Patch the image list in regardless, so whatever did land is still recorded, then
+            // fail the batch if anything was lost.
+            updateSurveyMetaDataImages(surveyDbId, uploadedImagesArray, new SupabaseCallback() {
+                @Override
+                public void onSuccess(JSONObject result) {
+                    if (tally.hasFailures()) {
+                        Log.e(TAG, "Image upload incomplete: " + tally.summary());
+                        callback.onError(tally.summary());
+                    } else {
+                        callback.onSuccess(result);
+                    }
+                }
+
+                @Override
+                public void onError(String message) {
+                    callback.onError(tally.hasFailures()
+                            ? message + " (" + tally.summary() + ")" : message);
+                }
+            });
             return;
         }
 
@@ -1475,6 +1631,7 @@ public class SupabaseClient {
             public void onSuccess(JSONObject result) {
                     try {
                         String publicUrl = result.getString("url");
+                        String storagePath = result.optString("path", null);
 
                     double lat = 0, lon = 0;
                     String capturedAt = null;
@@ -1521,6 +1678,12 @@ public class SupabaseClient {
                     imageRecord.put("survey_id", surveyDbId);
                     imageRecord.put("filename", imageFile.getName());
                     imageRecord.put("storage_url", publicUrl);
+                    // Lets a consumer re-sign the object when the 10-year URL is not what it
+                    // wants, instead of parsing the path back out of storage_url.
+                    if (storagePath != null && !storagePath.isEmpty()) {
+                        imageRecord.put("storage_path", storagePath);
+                    }
+                    imageRecord.put("storage_bucket", "survey-images");
                     imageRecord.put("latitude", lat);
                     imageRecord.put("longitude", lon);
                     if (capturedAt != null) {
@@ -1560,33 +1723,38 @@ public class SupabaseClient {
                                 metaImg.put("gps", gps);
 
                                 uploadedImagesArray.put(metaImg);
+                                tally.uploaded++;
                             } catch (JSONException e) {
                                 Log.e(TAG, "Error creating meta image object", e);
+                                tally.recordFailure(imageFile.getName(), "metadata entry failed");
                             }
-                            
+
                             // Process next image
-                            uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, pciRecords, callback);
+                            uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, pciRecords, tally, callback);
                         }
 
                         @Override
                         public void onError(String message) {
+                            // The file is in storage but has no row, so keep going and let the
+                            // tally fail the batch at the end rather than losing the rest.
                             Log.e(TAG, "Failed to insert image record: " + message);
-                            // Continue to next image anyway
-                            uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, pciRecords, callback);
+                            tally.recordFailure(imageFile.getName(), "db insert: " + message);
+                            uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, pciRecords, tally, callback);
                         }
                     });
 
                 } catch (JSONException e) {
                     Log.e(TAG, "Error processing upload result", e);
-                    uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, pciRecords, callback);
+                    tally.recordFailure(imageFile.getName(), "bad upload result");
+                    uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, pciRecords, tally, callback);
                 }
             }
 
             @Override
             public void onError(String message) {
                 Log.e(TAG, "Failed to upload image " + imageFile.getName() + ": " + message);
-                // Continue to next image anyway
-                uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, pciRecords, callback);
+                tally.recordFailure(imageFile.getName(), message);
+                uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, pciRecords, tally, callback);
             }
         });
     }
@@ -1663,25 +1831,25 @@ public class SupabaseClient {
                         String responseBody = response.body() != null ? response.body().string() : "";
                         
                         if (response.isSuccessful()) {
-                            // Since the bucket might be private, we generate a signed URL
-                                // instead of assuming a public URL.
+                            // survey-images is a private bucket, so a signed URL is the only
+                            // usable link. There is deliberately no public-URL fallback: that
+                            // path produced a /object/public/... link that can never resolve and
+                            // then stored it in survey_images.storage_url as if it worked.
                                 getSignedUrl(path, new SupabaseCallback() {
                                     @Override
                                     public void onSuccess(JSONObject result) {
+                                        try {
+                                            result.put("path", path);
+                                        } catch (JSONException e) {
+                                            Log.w(TAG, "Could not attach storage path", e);
+                                        }
                                         mainHandler.post(() -> callback.onSuccess(result));
                                     }
-                                    
+
                                     @Override
                                     public void onError(String message) {
-                                        // Fallback to public URL if signing fails, just in case
-                                        try {
-                                            String publicUrl = SUPABASE_URL + "/storage/v1/object/public/survey-images/" + path;
-                                            JSONObject result = new JSONObject();
-                                            result.put("url", publicUrl);
-                                            mainHandler.post(() -> callback.onSuccess(result));
-                                        } catch (JSONException e) {
-                                            mainHandler.post(() -> callback.onError(message));
-                                        }
+                                        mainHandler.post(() -> callback.onError(
+                                                "Signing failed for " + path + ": " + message));
                                     }
                                 });
                             } else {
@@ -1780,8 +1948,13 @@ public class SupabaseClient {
 
     public void insertSurveyImageRecord(JSONObject imageData, SupabaseCallback callback) {
         try {
-            String url = SUPABASE_URL + "/rest/v1/survey_images";
-            
+            // Upsert on the (survey_id, filename) unique index. Retrying a survey whose images
+            // partly failed re-sends every file, and a plain insert would now hit a unique
+            // violation on the ones that already succeeded -- turning a recoverable retry into a
+            // permanent failure. merge-duplicates refreshes the row (the signed URL is new) and
+            // leaves the count correct either way.
+            String url = SUPABASE_URL + "/rest/v1/survey_images?on_conflict=survey_id,filename";
+
             String token = getAccessToken();
             if (token == null || token.isEmpty()) {
                 token = SUPABASE_ANON_KEY;
@@ -1797,7 +1970,7 @@ public class SupabaseClient {
                 .addHeader("apikey", SUPABASE_KEY)
                 .addHeader("Authorization", "Bearer " + token)
                 .addHeader("Content-Type", "application/json")
-                .addHeader("Prefer", "return=minimal")
+                .addHeader("Prefer", "return=minimal,resolution=merge-duplicates")
                 .build();
 
             client.newCall(request).enqueue(new Callback() {

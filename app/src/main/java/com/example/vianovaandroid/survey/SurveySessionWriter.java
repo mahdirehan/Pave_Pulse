@@ -83,6 +83,7 @@ public class SurveySessionWriter {
             SessionSnapshot s = new SessionSnapshot();
             s.surveyId = json.optString("surveyId", surveyDir.getName());
             s.surveyName = json.optString("surveyName", "Survey");
+            s.surveyNumber = json.optInt(SurveyNumberStore.METADATA_KEY, 0);
             s.status = json.optString("status", STATUS_RECORDING);
             s.iriIntervalMeters = (float) json.optDouble("iriIntervalMeters", 10);
             s.captureIntervalMeters = (float) json.optDouble("captureIntervalMeters", 5);
@@ -132,6 +133,9 @@ public class SurveySessionWriter {
         JSONObject json = new JSONObject();
         json.put("surveyId", s.surveyId);
         json.put("surveyName", s.surveyName);
+        if (s.surveyNumber > 0) {
+            json.put(SurveyNumberStore.METADATA_KEY, s.surveyNumber);
+        }
         json.put("iriIntervalMeters", s.iriIntervalMeters);
         json.put("captureIntervalMeters", s.captureIntervalMeters);
         json.put("distanceKm", s.distanceKm);
@@ -194,6 +198,8 @@ public class SurveySessionWriter {
     public static class SessionSnapshot {
         public String surveyId;
         public String surveyName;
+        /** Sequential device-local number, independent of whatever the user named the survey. */
+        public int surveyNumber;
         public String status;
         @Nullable public String recoveryStatus;
         public long startTimeMs;
