@@ -1,5 +1,7 @@
 package com.example.vianovaandroid.ui.survey;
 
+import com.example.vianovaandroid.settings.SettingsKeys;
+
 import android.Manifest;
 import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
@@ -45,7 +47,6 @@ import androidx.core.content.ContextCompat;
 import androidx.fragment.app.Fragment;
 
 import com.example.vianovaandroid.R;
-import com.example.vianovaandroid.SettingsActivity;
 import com.example.vianovaandroid.detection.Detection;
 import com.example.vianovaandroid.detection.DetectionOverlayDrawer;
 import com.example.vianovaandroid.detection.DetectionOverlayView;
@@ -135,13 +136,13 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     // ==================== Video state (loaded from SharedPreferences) ====================
     private boolean videoEnabled    = true;  // user toggle (may be flipped off by preflight)
     private boolean audioEnabled    = true;
-    private String  videoQuality    = SettingsActivity.DEFAULT_VIDEO_QUALITY;
+    private String  videoQuality    = SettingsKeys.DEFAULT_VIDEO_QUALITY;
     private boolean imageCaptureEnabled = true; // user toggle for image capture during survey
     // ==================== PCI capture mode ====================
     /** When on, the survey records high-resolution stills for backend PCI scoring. */
     private boolean pciMode = false;
     private boolean pciMaxResolution = false;
-    private float pciIntervalMeters = SettingsActivity.DEFAULT_PCI_CAPTURE_INTERVAL;
+    private float pciIntervalMeters = SettingsKeys.DEFAULT_PCI_CAPTURE_INTERVAL;
     /** Skips since the last pacing warning; the cumulative total lives on SurveyManager. */
     private int pciSkipsSinceWarning = 0;
     private long lastPaceWarnMs = 0L;
@@ -304,26 +305,26 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         // Load video preferences once at fragment creation.
         SharedPreferences prefs = requireContext()
                 .getSharedPreferences("survey_settings", Context.MODE_PRIVATE);
-        videoEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_VIDEO, true);
-        audioEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_VIDEO_AUDIO, true);
-        videoQuality = prefs.getString(SettingsActivity.KEY_VIDEO_QUALITY,
-                SettingsActivity.DEFAULT_VIDEO_QUALITY);
-        imageCaptureEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_IMAGE_CAPTURE, true);
+        videoEnabled = prefs.getBoolean(SettingsKeys.KEY_ENABLE_VIDEO, true);
+        audioEnabled = prefs.getBoolean(SettingsKeys.KEY_ENABLE_VIDEO_AUDIO, true);
+        videoQuality = prefs.getString(SettingsKeys.KEY_VIDEO_QUALITY,
+                SettingsKeys.DEFAULT_VIDEO_QUALITY);
+        imageCaptureEnabled = prefs.getBoolean(SettingsKeys.KEY_ENABLE_IMAGE_CAPTURE, true);
 
         // Detection preferences (default ON so users discover the feature)
-        detectionEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_DETECTION, true);
-        showDetectionConfidence = prefs.getBoolean(SettingsActivity.KEY_SHOW_CONFIDENCE, false);
-        minDetectionConfidence = prefs.getFloat(SettingsActivity.KEY_MIN_CONFIDENCE, 0.5f);
+        detectionEnabled = prefs.getBoolean(SettingsKeys.KEY_ENABLE_DETECTION, true);
+        showDetectionConfidence = prefs.getBoolean(SettingsKeys.KEY_SHOW_CONFIDENCE, false);
+        minDetectionConfidence = prefs.getFloat(SettingsKeys.KEY_MIN_CONFIDENCE, 0.5f);
 
         // PCI capture mode. Video and detection are mutually exclusive with it: the detection
         // path re-encodes the JPEG at q85 and draws boxes into the pixels, and binding
         // VideoCapture costs still resolution on most devices. Clear them here, before the
         // service and the preflight storage gate read them.
-        pciMode = prefs.getBoolean(SettingsActivity.KEY_PCI_MODE, false);
+        pciMode = prefs.getBoolean(SettingsKeys.KEY_PCI_MODE, false);
         if (pciMode) {
-            pciMaxResolution = prefs.getBoolean(SettingsActivity.KEY_PCI_MAX_RESOLUTION, false);
-            pciIntervalMeters = prefs.getFloat(SettingsActivity.KEY_PCI_CAPTURE_INTERVAL,
-                    SettingsActivity.DEFAULT_PCI_CAPTURE_INTERVAL);
+            pciMaxResolution = prefs.getBoolean(SettingsKeys.KEY_PCI_MAX_RESOLUTION, false);
+            pciIntervalMeters = prefs.getFloat(SettingsKeys.KEY_PCI_CAPTURE_INTERVAL,
+                    SettingsKeys.DEFAULT_PCI_CAPTURE_INTERVAL);
             imageCaptureEnabled = true;   // PCI mode is image capture; the toggle cannot veto it
             Log.i(TAG, String.format(Locale.US,
                     "PCI mode ON - forcing video/detection off (was video=%s detection=%s), "

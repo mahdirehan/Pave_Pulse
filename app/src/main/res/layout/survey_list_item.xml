@@ -147,7 +147,7 @@
             android:text="UPLOAD TO CLOUD"
             android:textSize="14sp"
             android:layout_marginTop="8dp"
-            android:backgroundTint="@color/purple_500"/>
+            android:backgroundTint="@color/primary"/>
 
     </LinearLayout>
 </androidx.cardview.widget.CardView> 

@@ -1,23 +1,18 @@
-package com.example.vianovaandroid;
+package com.example.vianovaandroid.ui.history;
 
-import android.Manifest;
+import android.app.Activity;
 import android.app.ProgressDialog;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
-import android.util.Base64;
 import android.util.Log;
 import android.view.LayoutInflater;
-import android.view.Menu;
-import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -27,11 +22,8 @@ import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
-import androidx.appcompat.app.AppCompatActivity;
-import androidx.appcompat.widget.Toolbar;
-import androidx.core.app.ActivityCompat;
-import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
+import androidx.fragment.app.Fragment;
 import androidx.recyclerview.widget.ItemTouchHelper;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -40,121 +32,127 @@ import androidx.work.OneTimeWorkRequest;
 import androidx.work.WorkInfo;
 import androidx.work.WorkManager;
 
-import com.example.vianovaandroid.data.GpsPoint;
+import com.example.vianovaandroid.MainActivity;
+import com.example.vianovaandroid.R;
+import com.example.vianovaandroid.SurveyDetailActivity;
 import com.example.vianovaandroid.data.SupabaseClient;
+import com.example.vianovaandroid.data.SurveyData;
 import com.example.vianovaandroid.survey.SurveyCatalog;
 import com.example.vianovaandroid.survey.SurveyPersistence;
-import com.example.vianovaandroid.data.SurveyData;
 import com.example.vianovaandroid.worker.DetectionCsvWorker;
 import com.example.vianovaandroid.worker.ImageZipWorker;
 import com.example.vianovaandroid.worker.VideoZipWorker;
-import com.google.android.gms.maps.model.LatLng;
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
+import com.google.android.material.appbar.MaterialToolbar;
 
-import org.json.JSONArray;
-import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.FileWriter;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.channels.FileChannel;
-import java.nio.file.Files;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
-public class SurveyHistoryActivity extends AppCompatActivity {
-    private static final String TAG = "SurveyHistoryActivity";
+/**
+ * Survey list — ported from SurveyHistoryActivity with behaviour parity.
+ *
+ * Every export and share path transfers unchanged: FileProvider, WorkManager and
+ * MediaStore all need a Context rather than an Activity. The one difference a
+ * Fragment introduces is that it can detach while an async callback is in flight,
+ * so callbacks that touch the view or context check isAdded() first.
+ */
+public class HistoryFragment extends Fragment {
+
+    private static final String TAG = "HistoryFragment";
+
     private RecyclerView recyclerView;
     private SurveyAdapter adapter;
     private List<SurveyData> surveys;
     private TextView noSurveysText;
     private SupabaseClient supabaseClient;
 
+    private final ExecutorService videoExportExecutor = Executors.newSingleThreadExecutor();
+
+    // markUploaded() patches summary.json/metadata.json and updates Room, neither of which may
+    // run on the UI thread -- Room throws outright.
+    private final ExecutorService uploadStatusExecutor = Executors.newSingleThreadExecutor();
+
+    public static HistoryFragment newInstance() {
+        return new HistoryFragment();
+    }
+
     @Override
-    protected void onCreate(Bundle savedInstanceState) {
+    public void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        setContentView(R.layout.activity_survey_history);
-
-        // Setup toolbar
-        Toolbar toolbar = findViewById(R.id.toolbar);
-        setSupportActionBar(toolbar);
-        getSupportActionBar().setDisplayHomeAsUpEnabled(true);
-        getSupportActionBar().setTitle("Survey History");
-
-        // Initialize views
-        recyclerView = findViewById(R.id.surveyRecyclerView);
-        noSurveysText = findViewById(R.id.noSurveysText);
-        
-        // Initialize SupabaseClient
-        supabaseClient = new SupabaseClient(this);
-        
-        // Initialize surveys list
         surveys = new ArrayList<>();
-        
-        // Setup RecyclerView
+    }
+
+    @Nullable
+    @Override
+    public View onCreateView(@NonNull LayoutInflater inflater, @Nullable ViewGroup container,
+                             @Nullable Bundle savedInstanceState) {
+        return inflater.inflate(R.layout.fragment_history, container, false);
+    }
+
+    @Override
+    public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
+        super.onViewCreated(view, savedInstanceState);
+
+        recyclerView = view.findViewById(R.id.surveyRecyclerView);
+        noSurveysText = view.findViewById(R.id.noSurveysText);
+
+        supabaseClient = new SupabaseClient(requireContext());
+
+        // The menu is scoped to this tab's own toolbar. An Activity-scoped MenuProvider
+        // would leak "Clear all" into the Settings tab, since both tabs share one Activity.
+        MaterialToolbar toolbar = view.findViewById(R.id.toolbar);
+        toolbar.inflateMenu(R.menu.survey_history_menu);
+        toolbar.setOnMenuItemClickListener(item -> {
+            if (item.getItemId() == R.id.action_clear_all) {
+                showClearAllConfirmationDialog();
+                return true;
+            }
+            return false;
+        });
+
         setupRecyclerView();
-        
-        // Load saved surveys
         loadSavedSurveys();
     }
 
-    @Override
-    public boolean onCreateOptionsMenu(Menu menu) {
-        getMenuInflater().inflate(R.menu.survey_history_menu, menu);
-        return true;
-    }
-
-    @Override
-    public boolean onOptionsItemSelected(MenuItem item) {
-        if (item.getItemId() == android.R.id.home) {
-            finish();
-            return true;
-        } else if (item.getItemId() == R.id.action_clear_all) {
-            showClearAllConfirmationDialog();
-            return true;
-        }
-        return super.onOptionsItemSelected(item);
-    }
-
     private void showClearAllConfirmationDialog() {
-        new AlertDialog.Builder(this)
-            .setTitle("Clear All Surveys")
+        new AlertDialog.Builder(requireContext())
+            .setTitle("Clear all surveys")
             .setMessage("Are you sure you want to delete all surveys? This action cannot be undone.")
-            .setPositiveButton("Clear All", (dialog, which) -> clearAllSurveys())
+            .setPositiveButton("Clear all", (dialog, which) -> clearAllSurveys())
             .setNegativeButton("Cancel", null)
             .show();
     }
 
     private void clearAllSurveys() {
-        SurveyCatalog.deleteAll(this);
+        SurveyCatalog.deleteAll(requireContext());
         surveys.clear();
         adapter.notifyDataSetChanged();
         updateEmptyState();
-        Toast.makeText(this, "All surveys cleared", Toast.LENGTH_SHORT).show();
+        Toast.makeText(requireContext(), "All surveys cleared", Toast.LENGTH_SHORT).show();
     }
 
     private void deleteSurvey(SurveyData survey) {
         try {
-            SurveyCatalog.deleteSurvey(this, survey.getSurveyId());
-            Toast.makeText(this, "Survey deleted", Toast.LENGTH_SHORT).show();
+            SurveyCatalog.deleteSurvey(requireContext(), survey.getSurveyId());
+            Toast.makeText(requireContext(), "Survey deleted", Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             Log.e(TAG, "Error deleting survey: " + e.getMessage());
-            Toast.makeText(this, "Error deleting survey", Toast.LENGTH_SHORT).show();
+            Toast.makeText(requireContext(), "Error deleting survey", Toast.LENGTH_SHORT).show();
         }
     }
 
     private void setupRecyclerView() {
-        recyclerView.setLayoutManager(new LinearLayoutManager(this));
+        recyclerView.setLayoutManager(new LinearLayoutManager(requireContext()));
         adapter = new SurveyAdapter(surveys);
         recyclerView.setAdapter(adapter);
 
@@ -169,10 +167,10 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             public void onSwiped(@NonNull RecyclerView.ViewHolder viewHolder, int direction) {
                 int position = viewHolder.getAdapterPosition();
                 SurveyData surveyToDelete = surveys.get(position);
-                
+
                 // Show confirmation dialog
-                new AlertDialog.Builder(SurveyHistoryActivity.this)
-                    .setTitle("Delete Survey")
+                new AlertDialog.Builder(requireContext())
+                    .setTitle("Delete survey")
                     .setMessage("Are you sure you want to delete this survey?")
                     .setPositiveButton("Delete", (dialog, which) -> {
                         deleteSurvey(surveyToDelete);
@@ -194,16 +192,17 @@ public class SurveyHistoryActivity extends AppCompatActivity {
     private void loadSavedSurveys() {
         try {
             surveys.clear();
-            surveys.addAll(SurveyCatalog.loadAll(this));
+            surveys.addAll(SurveyCatalog.loadAll(requireContext()));
             Log.d(TAG, "Loaded " + surveys.size() + " surveys");
 
-            runOnUiThread(() -> {
+            requireActivity().runOnUiThread(() -> {
+                if (!isAdded()) return;
                 updateEmptyState();
                 adapter.notifyDataSetChanged();
             });
         } catch (Exception e) {
             Log.e(TAG, "Error loading surveys", e);
-            Toast.makeText(this, "Error loading surveys: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            Toast.makeText(requireContext(), "Error loading surveys: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
 
@@ -219,15 +218,15 @@ public class SurveyHistoryActivity extends AppCompatActivity {
 
     private void downloadKml(SurveyData survey) {
         try {
-            File surveysDir = new File(getExternalFilesDir(null), "surveys");
+            File surveysDir = new File(requireContext().getExternalFilesDir(null), "surveys");
             File surveyDir = new File(surveysDir, survey.getSurveyId());
             File kmlFile = new File(surveyDir, survey.getSurveyId() + ".kml");
-            
+
             if (kmlFile.exists()) {
                 // Use FileProvider to create a content URI
                 Uri fileUri = FileProvider.getUriForFile(
-                    this,
-                    getApplicationContext().getPackageName() + ".provider",
+                    requireContext(),
+                    requireContext().getApplicationContext().getPackageName() + ".provider",
                     kmlFile
                 );
 
@@ -241,26 +240,26 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 // Start the sharing activity
                 startActivity(Intent.createChooser(shareIntent, "Share KML File"));
             } else {
-                Toast.makeText(this, "KML file not found", Toast.LENGTH_SHORT).show();
+                Toast.makeText(requireContext(), "KML file not found", Toast.LENGTH_SHORT).show();
                 Log.e(TAG, "KML file not found at path: " + kmlFile.getAbsolutePath());
             }
         } catch (Exception e) {
             Log.e(TAG, "Error downloading KML: " + e.getMessage());
-            Toast.makeText(this, "Error downloading KML: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            Toast.makeText(requireContext(), "Error downloading KML: " + e.getMessage(), Toast.LENGTH_SHORT).show();
         }
     }
 
     private void downloadMetadata(SurveyData survey) {
         try {
-            File surveysDir = new File(getExternalFilesDir(null), "surveys");
+            File surveysDir = new File(requireContext().getExternalFilesDir(null), "surveys");
             File surveyDir = new File(surveysDir, survey.getSurveyId());
             File metadataFile = new File(surveyDir, "metadata.json");
-            
+
             if (metadataFile.exists()) {
                 // Use FileProvider to create a content URI
                 Uri fileUri = FileProvider.getUriForFile(
-                    this,
-                    getApplicationContext().getPackageName() + ".provider",
+                    requireContext(),
+                    requireContext().getApplicationContext().getPackageName() + ".provider",
                     metadataFile
                 );
 
@@ -274,48 +273,64 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 // Start the sharing activity
                 startActivity(Intent.createChooser(shareIntent, "Share Metadata File"));
             } else {
-                Toast.makeText(this, "Metadata file not found", Toast.LENGTH_SHORT).show();
+                Toast.makeText(requireContext(), "Metadata file not found", Toast.LENGTH_SHORT).show();
                 Log.e(TAG, "Metadata file not found at path: " + metadataFile.getAbsolutePath());
             }
         } catch (Exception e) {
             Log.e(TAG, "Error downloading metadata: " + e.getMessage());
-            Toast.makeText(this, "Error downloading metadata: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            Toast.makeText(requireContext(), "Error downloading metadata: " + e.getMessage(), Toast.LENGTH_SHORT).show();
         }
     }
 
     private void uploadToCloud(SurveyData survey) {
         if (supabaseClient == null) {
-            supabaseClient = new SupabaseClient(this);
+            supabaseClient = new SupabaseClient(requireContext());
         }
 
         supabaseClient.uploadSurveyData(survey, new SupabaseClient.SupabaseCallback() {
             @Override
             public void onSuccess(JSONObject result) {
-                runOnUiThread(() -> {
-                    try {
-                        int supabaseId = result != null ? result.optInt("id", -1) : -1;
-                        if (supabaseId > 0) {
-                            SurveyCatalog.markUploaded(
-                                    SurveyHistoryActivity.this,
-                                    survey.getSurveyId(),
-                                    supabaseId);
+                if (getActivity() == null) return;
+                final int supabaseId = result != null ? result.optInt("id", -1) : -1;
+                // Application context: the write outlives the fragment if it is torn down mid-upload.
+                final Context appContext = requireContext().getApplicationContext();
+
+                uploadStatusExecutor.execute(() -> {
+                    boolean persisted = true;
+                    if (supabaseId > 0) {
+                        try {
+                            SurveyCatalog.markUploaded(appContext, survey.getSurveyId(), supabaseId);
+                        } catch (Exception e) {
+                            Log.e(TAG, "Failed to persist upload status", e);
+                            persisted = false;
                         }
-                        updateSurveyUploadState(survey.getSurveyId(), supabaseId);
-                        Toast.makeText(SurveyHistoryActivity.this,
-                                "Survey uploaded successfully", Toast.LENGTH_SHORT).show();
-                    } catch (Exception e) {
-                        Log.e(TAG, "Failed to persist upload status", e);
-                        Toast.makeText(SurveyHistoryActivity.this,
-                                "Uploaded, but failed to save local status", Toast.LENGTH_SHORT).show();
                     }
+
+                    final boolean statusSaved = persisted;
+                    Activity activity = getActivity();
+                    if (activity == null) return;
+                    activity.runOnUiThread(() -> {
+                        if (!isAdded()) return;
+                        updateSurveyUploadState(survey.getSurveyId(), supabaseId);
+                        Toast.makeText(requireContext(),
+                                statusSaved
+                                        ? "Survey uploaded successfully"
+                                        : "Uploaded, but failed to save local status",
+                                Toast.LENGTH_SHORT).show();
+                    });
                 });
             }
 
             @Override
             public void onError(String error) {
-                runOnUiThread(() ->
-                    Toast.makeText(SurveyHistoryActivity.this,
-                        "Upload failed: " + error, Toast.LENGTH_SHORT).show());
+                if (getActivity() == null) return;
+                requireActivity().runOnUiThread(() -> {
+                    if (!isAdded()) return;
+                    // LONG: a partial-image failure reports which files were lost, and the
+                    // survey stays un-marked so the retry can pick it up.
+                    Toast.makeText(requireContext(),
+                        "Upload failed: " + error, Toast.LENGTH_LONG).show();
+                });
             }
         });
     }
@@ -400,35 +415,41 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 }
                 if (survey.isUploaded()) {
                     uploadedBadge.setVisibility(View.VISIBLE);
-                    uploadToCloudButton.setText("UPLOADED");
+                    uploadToCloudButton.setText("SENT");
                     uploadToCloudButton.setEnabled(false);
                 } else {
                     uploadedBadge.setVisibility(View.GONE);
-                    uploadToCloudButton.setText("UPLOAD TO CLOUD");
+                    uploadToCloudButton.setText("UPLOAD");
                     uploadToCloudButton.setEnabled(true);
                 }
                 surveyId.setText("Survey ID: " + survey.getSurveyId());
                 surveyDate.setText(new SimpleDateFormat("MMM dd, yyyy HH:mm", Locale.US)
                     .format(survey.getStartTime()));
-                
-                avgSpeed.setText(String.format(Locale.US, "Avg Speed: %.1f km/h", 
+
+                avgSpeed.setText(String.format(Locale.US, "Avg Speed: %.1f km/h",
                     survey.getAverageSpeed()));
-                avgVerticalAcc.setText(String.format(Locale.US, "Avg Vertical Acc: %.1f m/s²", 
+                avgVerticalAcc.setText(String.format(Locale.US, "Avg Vertical Acc: %.1f m/s²",
                     survey.getAverageVerticalAcceleration()));
 
-                downloadKmlButton.setOnClickListener(v -> SurveyHistoryActivity.this.downloadKml(survey));
-                downloadMetadataButton.setOnClickListener(v -> SurveyHistoryActivity.this.downloadMetadata(survey));
-                uploadToCloudButton.setOnClickListener(v -> SurveyHistoryActivity.this.uploadToCloud(survey));
-                exportImagesButton.setOnClickListener(v -> SurveyHistoryActivity.this.exportSurveyImages(survey));
-                exportVideoButton.setOnClickListener(v -> SurveyHistoryActivity.this.exportSurveyVideo(survey));
+                itemView.setOnClickListener(v -> {
+                    Intent intent = new Intent(requireContext(), SurveyDetailActivity.class);
+                    intent.putExtra(SurveyDetailActivity.EXTRA_SURVEY_ID, survey.getSurveyId());
+                    startActivity(intent);
+                });
+
+                downloadKmlButton.setOnClickListener(v -> HistoryFragment.this.downloadKml(survey));
+                downloadMetadataButton.setOnClickListener(v -> HistoryFragment.this.downloadMetadata(survey));
+                uploadToCloudButton.setOnClickListener(v -> HistoryFragment.this.uploadToCloud(survey));
+                exportImagesButton.setOnClickListener(v -> HistoryFragment.this.exportSurveyImages(survey));
+                exportVideoButton.setOnClickListener(v -> HistoryFragment.this.exportSurveyVideo(survey));
                 if (exportDetectionsButton != null) {
                     exportDetectionsButton.setOnClickListener(v ->
-                            SurveyHistoryActivity.this.exportSurveyDetections(survey));
+                            HistoryFragment.this.exportSurveyDetections(survey));
                 }
             }
         }
     }
-    
+
     // ==================== Detection CSV Export with WorkManager ====================
 
     /**
@@ -437,16 +458,16 @@ public class SurveyHistoryActivity extends AppCompatActivity {
      * runs and a share sheet when it succeeds.
      */
     private void exportSurveyDetections(SurveyData survey) {
-        File detectionsJson = new File(getExternalFilesDir(null),
+        File detectionsJson = new File(requireContext().getExternalFilesDir(null),
                 "surveys/" + survey.getSurveyId() + "/detections.json");
         if (!detectionsJson.exists()) {
-            Toast.makeText(this,
+            Toast.makeText(requireContext(),
                     "No road sign detections recorded for this survey",
                     Toast.LENGTH_LONG).show();
             return;
         }
 
-        ProgressDialog progressDialog = new ProgressDialog(this);
+        ProgressDialog progressDialog = new ProgressDialog(requireContext());
         progressDialog.setTitle("Exporting Detections");
         progressDialog.setMessage("Converting detections to CSV...");
         progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
@@ -463,10 +484,10 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 .setInputData(inputData)
                 .build();
 
-        WorkManager wm = WorkManager.getInstance(this);
+        WorkManager wm = WorkManager.getInstance(requireContext());
         wm.enqueue(request);
         wm.getWorkInfoByIdLiveData(request.getId())
-                .observe(this, info -> {
+                .observe(getViewLifecycleOwner(), info -> {
                     if (info == null) return;
                     if (info.getState() == WorkInfo.State.RUNNING) {
                         Data progress = info.getProgress();
@@ -483,7 +504,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                         int count = info.getOutputData()
                                 .getInt(DetectionCsvWorker.KEY_DETECTION_COUNT, 0);
                         if (csvPath != null) {
-                            Toast.makeText(this,
+                            Toast.makeText(requireContext(),
                                     "Exported " + count + " detections",
                                     Toast.LENGTH_SHORT).show();
                             shareDetectionsCsv(new File(csvPath));
@@ -492,7 +513,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                         progressDialog.dismiss();
                         String error = info.getOutputData()
                                 .getString(DetectionCsvWorker.KEY_ERROR);
-                        Toast.makeText(this,
+                        Toast.makeText(requireContext(),
                                 "Export failed: " + (error != null ? error : "unknown error"),
                                 Toast.LENGTH_LONG).show();
                     }
@@ -505,7 +526,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
      * file is exposed via FileProvider correctly.
      */
     private void shareDetectionsCsv(File csv) {
-        new AlertDialog.Builder(this)
+        new AlertDialog.Builder(requireContext())
                 .setTitle("Detections CSV ready")
                 .setMessage(csv.getName() + " (" + (csv.length() / 1024) + " KB)\n\n"
                         + "Save to Downloads or share to another app?")
@@ -518,67 +539,67 @@ public class SurveyHistoryActivity extends AppCompatActivity {
     }
 
     // ==================== Image Export with WorkManager ====================
-    
+
     private void exportSurveyImages(SurveyData survey) {
         // Check if images exist for this survey
-        File imagesDir = new File(getExternalFilesDir(null), 
+        File imagesDir = new File(requireContext().getExternalFilesDir(null),
             "surveys/" + survey.getSurveyId() + "/images");
-        
+
         if (!imagesDir.exists()) {
-            Toast.makeText(this, "No images folder found for this survey", 
+            Toast.makeText(requireContext(), "No images folder found for this survey",
                 Toast.LENGTH_SHORT).show();
             return;
         }
-        
-        File[] images = imagesDir.listFiles((dir, name) -> 
-            name.toLowerCase().endsWith(".jpg") || 
+
+        File[] images = imagesDir.listFiles((dir, name) ->
+            name.toLowerCase().endsWith(".jpg") ||
             name.toLowerCase().endsWith(".jpeg") ||
             name.toLowerCase().endsWith(".png"));
-        
+
         if (images == null || images.length == 0) {
-            Toast.makeText(this, "No images found for this survey", 
+            Toast.makeText(requireContext(), "No images found for this survey",
                 Toast.LENGTH_SHORT).show();
             return;
         }
-        
+
         int imageCount = images.length;
-        
+
         // Show confirmation dialog
-        new AlertDialog.Builder(this)
+        new AlertDialog.Builder(requireContext())
             .setTitle("Export Images")
-            .setMessage(String.format(Locale.US, 
+            .setMessage(String.format(Locale.US,
                 "Export %d images as ZIP file?\nThis may take a moment.", imageCount))
             .setPositiveButton("Export", (dialog, which) -> startZipCreation(survey))
             .setNegativeButton("Cancel", null)
             .show();
     }
-    
+
     private void startZipCreation(SurveyData survey) {
         // Show progress dialog
-        ProgressDialog progressDialog = new ProgressDialog(this);
+        ProgressDialog progressDialog = new ProgressDialog(requireContext());
         progressDialog.setTitle("Creating ZIP");
         progressDialog.setMessage("Processing images...");
         progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
         progressDialog.setMax(100);
         progressDialog.setCancelable(false);
         progressDialog.show();
-        
+
         // Create WorkManager request
         Data inputData = new Data.Builder()
             .putString(ImageZipWorker.KEY_SURVEY_ID, survey.getSurveyId())
             .putString(ImageZipWorker.KEY_SURVEY_NAME, survey.getSurveyName())
             .build();
-        
+
         OneTimeWorkRequest zipRequest = new OneTimeWorkRequest.Builder(ImageZipWorker.class)
             .setInputData(inputData)
             .build();
-        
-        WorkManager workManager = WorkManager.getInstance(this);
+
+        WorkManager workManager = WorkManager.getInstance(requireContext());
         workManager.enqueue(zipRequest);
-        
+
         // Observe progress and result
         workManager.getWorkInfoByIdLiveData(zipRequest.getId())
-            .observe(this, workInfo -> {
+            .observe(getViewLifecycleOwner(), workInfo -> {
                 if (workInfo != null) {
                     if (workInfo.getState() == WorkInfo.State.RUNNING) {
                         Data progress = workInfo.getProgress();
@@ -588,37 +609,35 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                         if (currentFile != null) {
                             progressDialog.setMessage("Processing: " + currentFile);
                         }
-                        
+
                     } else if (workInfo.getState() == WorkInfo.State.SUCCEEDED) {
                         progressDialog.dismiss();
                         String zipPath = workInfo.getOutputData().getString(ImageZipWorker.KEY_ZIP_PATH);
                         int imageCount = workInfo.getOutputData().getInt(ImageZipWorker.KEY_IMAGE_COUNT, 0);
-                        
+
                         if (zipPath != null) {
-                            Toast.makeText(this, 
+                            Toast.makeText(requireContext(),
                                 String.format(Locale.US, "ZIP created with %d images", imageCount),
                                 Toast.LENGTH_SHORT).show();
                             shareZipFile(zipPath);
                         }
-                        
+
                     } else if (workInfo.getState() == WorkInfo.State.FAILED) {
                         progressDialog.dismiss();
                         String error = workInfo.getOutputData().getString("error");
-                        Toast.makeText(this, 
-                            "Failed to create ZIP: " + (error != null ? error : "Unknown error"), 
+                        Toast.makeText(requireContext(),
+                            "Failed to create ZIP: " + (error != null ? error : "Unknown error"),
                             Toast.LENGTH_SHORT).show();
                     }
                 }
             });
     }
-    
+
     private void shareZipFile(String zipPath) {
         shareFile(new File(zipPath), "application/zip", "Share Images ZIP");
     }
 
     // ==================== Video Export (smart: raw mp4 for single file, zip for multi) ====================
-
-    private final ExecutorService videoExportExecutor = Executors.newSingleThreadExecutor();
 
     /**
      * Entry point for the EXPORT VIDEO button. Examines the survey's videos folder and:
@@ -639,7 +658,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
      */
     private void exportSurveyVideo(SurveyData survey) {
         // Block export while the overlay worker is still encoding for this survey.
-        WorkManager wm = WorkManager.getInstance(this);
+        WorkManager wm = WorkManager.getInstance(requireContext());
         com.google.common.util.concurrent.ListenableFuture<java.util.List<WorkInfo>> future =
                 wm.getWorkInfosByTag(survey.getSurveyId());
         try {
@@ -647,7 +666,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             for (WorkInfo info : infos) {
                 if (info.getState() == WorkInfo.State.RUNNING
                         || info.getState() == WorkInfo.State.ENQUEUED) {
-                    new AlertDialog.Builder(this)
+                    new AlertDialog.Builder(requireContext())
                             .setTitle("Still Processing")
                             .setMessage("The detection overlay is still being applied to this survey's video. " +
                                     "Please wait a moment and try again.")
@@ -661,7 +680,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             // Non-fatal: proceed with export even if we can't check worker state.
         }
 
-        File videosDir = new File(getExternalFilesDir(null),
+        File videosDir = new File(requireContext().getExternalFilesDir(null),
                 "surveys/" + survey.getSurveyId() + "/videos");
         // Exclude *.raw.mp4 backup copies and any leftover *_overlay.mp4 sidecars that
         // were not successfully renamed over the original (failed-rename case in VideoOverlayWorker).
@@ -674,7 +693,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 })
                 : null;
         if (videos == null || videos.length == 0) {
-            Toast.makeText(this, "No video found for this survey", Toast.LENGTH_SHORT).show();
+            Toast.makeText(requireContext(), "No video found for this survey", Toast.LENGTH_SHORT).show();
             return;
         }
         long totalBytes = 0;
@@ -683,7 +702,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
         final File singleVideo = singleFile ? videos[0] : null;
         String sizeStr = String.format(Locale.US, "%.1f MB", totalBytes / 1024.0 / 1024.0);
 
-        new AlertDialog.Builder(this)
+        new AlertDialog.Builder(requireContext())
             .setTitle("Export Video")
             .setMessage(singleFile
                     ? "Export 1 video file (" + sizeStr + ") as MP4?"
@@ -710,7 +729,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
      * Multi-file branch - enqueue {@link VideoZipWorker} and route to share/save on success.
      */
     private void startVideoZipCreation(SurveyData survey, boolean share) {
-        ProgressDialog progressDialog = new ProgressDialog(this);
+        ProgressDialog progressDialog = new ProgressDialog(requireContext());
         progressDialog.setTitle("Creating Video ZIP");
         progressDialog.setMessage("Processing videos...");
         progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
@@ -727,11 +746,11 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 .setInputData(inputData)
                 .build();
 
-        WorkManager workManager = WorkManager.getInstance(this);
+        WorkManager workManager = WorkManager.getInstance(requireContext());
         workManager.enqueue(zipRequest);
 
         workManager.getWorkInfoByIdLiveData(zipRequest.getId())
-                .observe(this, workInfo -> {
+                .observe(getViewLifecycleOwner(), workInfo -> {
                     if (workInfo == null) return;
                     if (workInfo.getState() == WorkInfo.State.RUNNING) {
                         Data progress = workInfo.getProgress();
@@ -746,7 +765,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                         String zipPath = workInfo.getOutputData().getString(VideoZipWorker.KEY_ZIP_PATH);
                         int videoCount = workInfo.getOutputData().getInt(VideoZipWorker.KEY_VIDEO_COUNT, 0);
                         if (zipPath != null) {
-                            Toast.makeText(this,
+                            Toast.makeText(requireContext(),
                                     String.format(Locale.US, "ZIP created with %d videos", videoCount),
                                     Toast.LENGTH_SHORT).show();
                             File zipFile = new File(zipPath);
@@ -759,7 +778,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                     } else if (workInfo.getState() == WorkInfo.State.FAILED) {
                         progressDialog.dismiss();
                         String error = workInfo.getOutputData().getString("error");
-                        Toast.makeText(this,
+                        Toast.makeText(requireContext(),
                                 "Failed to create video ZIP: " + (error != null ? error : "Unknown error"),
                                 Toast.LENGTH_LONG).show();
                     }
@@ -772,8 +791,8 @@ public class SurveyHistoryActivity extends AppCompatActivity {
      */
     private void shareFile(File file, String mime, String chooserTitle) {
         try {
-            Uri uri = FileProvider.getUriForFile(this,
-                    getApplicationContext().getPackageName() + ".provider", file);
+            Uri uri = FileProvider.getUriForFile(requireContext(),
+                    requireContext().getApplicationContext().getPackageName() + ".provider", file);
             Intent shareIntent = new Intent(Intent.ACTION_SEND);
             shareIntent.setType(mime);
             shareIntent.putExtra(Intent.EXTRA_STREAM, uri);
@@ -782,7 +801,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             startActivity(Intent.createChooser(shareIntent, chooserTitle));
         } catch (Exception e) {
             Log.e(TAG, "Error sharing file", e);
-            Toast.makeText(this, "Error sharing file: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            Toast.makeText(requireContext(), "Error sharing file: " + e.getMessage(), Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -793,7 +812,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
      * since large videos can take several seconds.
      */
     private void saveFileToDownloads(File src, String mime) {
-        ProgressDialog dlg = new ProgressDialog(this);
+        ProgressDialog dlg = new ProgressDialog(requireContext());
         dlg.setTitle("Saving to Downloads");
         dlg.setMessage("Copying " + src.getName() + "...");
         dlg.setCancelable(false);
@@ -806,16 +825,20 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 } else {
                     saveViaLegacyDownloads(src, mime);
                 }
-                runOnUiThread(() -> {
+                if (getActivity() == null) return;
+                requireActivity().runOnUiThread(() -> {
                     dlg.dismiss();
-                    Toast.makeText(this, "Saved to Downloads: " + src.getName(),
+                    if (!isAdded()) return;
+                    Toast.makeText(requireContext(), "Saved to Downloads: " + src.getName(),
                             Toast.LENGTH_LONG).show();
                 });
             } catch (Exception e) {
                 Log.e(TAG, "Save to Downloads failed", e);
-                runOnUiThread(() -> {
+                if (getActivity() == null) return;
+                requireActivity().runOnUiThread(() -> {
                     dlg.dismiss();
-                    Toast.makeText(this, "Save failed: " + e.getMessage(),
+                    if (!isAdded()) return;
+                    Toast.makeText(requireContext(), "Save failed: " + e.getMessage(),
                             Toast.LENGTH_LONG).show();
                 });
             }
@@ -829,10 +852,11 @@ public class SurveyHistoryActivity extends AppCompatActivity {
         cv.put(MediaStore.Downloads.MIME_TYPE, mime);
         cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
         cv.put(MediaStore.Downloads.IS_PENDING, 1);
-        Uri dst = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+        Uri dst = requireContext().getContentResolver()
+                .insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
         if (dst == null) throw new IOException("MediaStore.insert returned null");
         try (FileInputStream in = new FileInputStream(src);
-             OutputStream out = getContentResolver().openOutputStream(dst)) {
+             OutputStream out = requireContext().getContentResolver().openOutputStream(dst)) {
             if (out == null) throw new IOException("openOutputStream returned null");
             byte[] buf = new byte[8192];
             int n;
@@ -842,7 +866,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
         }
         ContentValues done = new ContentValues();
         done.put(MediaStore.Downloads.IS_PENDING, 0);
-        getContentResolver().update(dst, done, null, null);
+        requireContext().getContentResolver().update(dst, done, null, null);
     }
 
     private void saveViaLegacyDownloads(File src, String mime) throws IOException {
@@ -860,26 +884,27 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 out.write(buf, 0, n);
             }
         }
-        MediaScannerConnection.scanFile(this,
+        MediaScannerConnection.scanFile(requireContext(),
                 new String[]{dst.getAbsolutePath()},
                 new String[]{mime},
                 null);
     }
 
     @Override
-    public boolean onSupportNavigateUp() {
-        finish();  // This will properly close the activity
-        return true;
+    public void onResume() {
+        super.onResume();
+        loadSavedSurveys();  // Reload so a survey finished on another tab appears
+    }
+
+    /** Force a refresh of the list. Public: MainActivity calls it after a survey completes. */
+    public void refreshSurveyList() {
+        loadSavedSurveys();
     }
 
     @Override
-    protected void onResume() {
-        super.onResume();
-        loadSavedSurveys();  // Reload surveys when activity resumes
+    public void onDestroy() {
+        super.onDestroy();
+        videoExportExecutor.shutdown();
+        uploadStatusExecutor.shutdown();
     }
-
-    // Add this method to force refresh the list
-    private void refreshSurveyList() {
-        loadSavedSurveys();
-    }
-} 
+}

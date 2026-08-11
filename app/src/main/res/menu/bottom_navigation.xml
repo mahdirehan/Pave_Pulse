@@ -1,16 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <menu xmlns:android="http://schemas.android.com/apk/res/android">
     <item
-        android:id="@+id/nav_home"
-        android:icon="@drawable/ic_home"
-        android:title="Home" />
+        android:id="@+id/nav_survey"
+        android:icon="@drawable/ic_play_arrow"
+        android:title="@string/tab_survey" />
     <item
-        android:id="@+id/nav_uploads"
-        android:icon="@drawable/ic_cloud_upload"
-        android:title="Uploads" />
+        android:id="@+id/nav_history"
+        android:icon="@drawable/ic_history"
+        android:title="@string/tab_history" />
     <item
         android:id="@+id/nav_settings"
         android:icon="@drawable/ic_settings"
-        android:title="Settings" />
+        android:title="@string/tab_settings" />
 </menu>
-

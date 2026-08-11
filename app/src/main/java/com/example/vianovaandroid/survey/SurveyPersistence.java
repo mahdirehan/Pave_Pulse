@@ -69,6 +69,7 @@ public final class SurveyPersistence {
 
         JSONObject metadata = buildMetadataFromResult(context, result, isoFormat, startTimeMs, endTime, mode);
         attachImageAndPciMetadata(surveyDir, metadata);
+        attachSurveyNumber(surveyDir, metadata);
         writeJsonFile(new File(surveyDir, "metadata.json"), metadata, 4);
 
         JSONObject summary = buildSummaryFromResult(result, isoFormat, startTimeMs, endTime, mode);
@@ -155,6 +156,7 @@ public final class SurveyPersistence {
 
             attachVideoMetadataIfPresent(surveyDir, metadata);
             attachImageAndPciMetadata(surveyDir, metadata);
+            attachSurveyNumber(surveyDir, metadata);
             writeJsonFile(new File(surveyDir, "metadata.json"), metadata, 2);
 
             JSONObject summary = new JSONObject();
@@ -348,6 +350,19 @@ public final class SurveyPersistence {
      * constructor, and {@code stopSurvey()} checkpoints the session before the result is
      * built, so the file is guaranteed current by the time this runs.
      */
+    /**
+     * Copies the survey's sequential number from session.json into metadata.json, so the number
+     * survives into the upload payload and the folder can identify itself without the prefs that
+     * minted it.
+     */
+    private static void attachSurveyNumber(@NonNull File surveyDir,
+                                           @NonNull JSONObject metadata) throws Exception {
+        int number = SurveyNumberStore.readNumber(surveyDir);
+        if (number > 0) {
+            metadata.put(SurveyNumberStore.METADATA_KEY, number);
+        }
+    }
+
     private static void attachImageAndPciMetadata(@NonNull File surveyDir,
                                                   @NonNull JSONObject metadata) throws Exception {
         metadata.put("imagesCaptured", countImages(surveyDir));

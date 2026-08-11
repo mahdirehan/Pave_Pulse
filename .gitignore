@@ -27,3 +27,6 @@ data.yaml
 *.pdf
 PaveAgent_*.docx
 PaveAgent_*.pdf
+
+# Brainstorming companion mockups
+.superpowers/
