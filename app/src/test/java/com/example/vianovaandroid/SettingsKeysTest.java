@@ -59,6 +59,13 @@ public class SettingsKeysTest {
     }
 
     @Test
+    public void signInventoryKeysAreUnchanged() {
+        assertEquals("sign_inventory_enabled", SettingsKeys.KEY_SIGN_INVENTORY_ENABLED);
+        assertEquals("sign_min_frames", SettingsKeys.KEY_SIGN_MIN_FRAMES);
+        assertEquals("sign_merge_radius_m", SettingsKeys.KEY_SIGN_MERGE_RADIUS_M);
+    }
+
+    @Test
     public void autoPauseKeysAreUnchanged() {
         assertEquals("auto_pause_enabled", SettingsKeys.KEY_AUTO_PAUSE_ENABLED);
         assertEquals("auto_pause_dwell_seconds", SettingsKeys.KEY_AUTO_PAUSE_DWELL_SECONDS);

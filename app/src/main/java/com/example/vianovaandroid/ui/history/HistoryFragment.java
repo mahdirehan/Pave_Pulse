@@ -40,6 +40,7 @@ import com.example.vianovaandroid.data.SurveyData;
 import com.example.vianovaandroid.survey.SurveyCatalog;
 import com.example.vianovaandroid.survey.SurveyPersistence;
 import com.example.vianovaandroid.worker.DetectionCsvWorker;
+import com.example.vianovaandroid.worker.SignInventoryCsvWorker;
 import com.example.vianovaandroid.worker.ImageZipWorker;
 import com.example.vianovaandroid.worker.VideoZipWorker;
 import com.google.android.material.appbar.MaterialToolbar;
@@ -326,6 +327,9 @@ public class HistoryFragment extends Fragment {
                 if (getActivity() == null) return;
                 requireActivity().runOnUiThread(() -> {
                     if (!isAdded()) return;
+                    // Rebind the row so the button leaves its disabled "SENDING" state and the
+                    // user can actually retry.
+                    restoreUploadButton(survey.getSurveyId());
                     // LONG: a partial-image failure reports which files were lost, and the
                     // survey stays un-marked so the retry can pick it up.
                     Toast.makeText(requireContext(),
@@ -333,6 +337,16 @@ public class HistoryFragment extends Fragment {
                 });
             }
         });
+    }
+
+    /** Rebinds a row after a failed upload, resetting its button from "SENDING" to "UPLOAD". */
+    private void restoreUploadButton(String surveyId) {
+        for (int i = 0; i < surveys.size(); i++) {
+            if (surveys.get(i).getSurveyId().equals(surveyId)) {
+                adapter.notifyItemChanged(i);
+                return;
+            }
+        }
     }
 
     private void updateSurveyUploadState(String surveyId, int supabaseSurveyId) {
@@ -439,7 +453,14 @@ public class HistoryFragment extends Fragment {
 
                 downloadKmlButton.setOnClickListener(v -> HistoryFragment.this.downloadKml(survey));
                 downloadMetadataButton.setOnClickListener(v -> HistoryFragment.this.downloadMetadata(survey));
-                uploadToCloudButton.setOnClickListener(v -> HistoryFragment.this.uploadToCloud(survey));
+                // Disabled on tap, not on completion: the button stayed live for the whole round
+                // trip, so a second tap started a duplicate upload. bind() re-enables it if the
+                // upload fails, since the row is rebound when the list refreshes.
+                uploadToCloudButton.setOnClickListener(v -> {
+                    uploadToCloudButton.setEnabled(false);
+                    uploadToCloudButton.setText("SENDING");
+                    HistoryFragment.this.uploadToCloud(survey);
+                });
                 exportImagesButton.setOnClickListener(v -> HistoryFragment.this.exportSurveyImages(survey));
                 exportVideoButton.setOnClickListener(v -> HistoryFragment.this.exportSurveyVideo(survey));
                 if (exportDetectionsButton != null) {
@@ -458,15 +479,100 @@ public class HistoryFragment extends Fragment {
      * runs and a share sheet when it succeeds.
      */
     private void exportSurveyDetections(SurveyData survey) {
-        File detectionsJson = new File(requireContext().getExternalFilesDir(null),
-                "surveys/" + survey.getSurveyId() + "/detections.json");
-        if (!detectionsJson.exists()) {
+        File surveyDir = new File(requireContext().getExternalFilesDir(null),
+                "surveys/" + survey.getSurveyId());
+        boolean hasDetections = new File(surveyDir, "detections.json").exists();
+        boolean hasSigns = new File(surveyDir, "signs.json").exists();
+
+        if (!hasDetections && !hasSigns) {
             Toast.makeText(requireContext(),
                     "No road sign detections recorded for this survey",
                     Toast.LENGTH_LONG).show();
             return;
         }
+        // The two exports answer different questions, and either can exist without
+        // the other - a survey with image capture off has signs but no detections.
+        if (hasSigns && !hasDetections) {
+            exportSignInventory(survey);
+            return;
+        }
+        if (hasSigns) {
+            new AlertDialog.Builder(requireContext())
+                    .setTitle("Export road signs")
+                    .setItems(new CharSequence[]{
+                            "Sign inventory (one row per sign)",
+                            "Raw detections (one row per image)"
+                    }, (d, which) -> {
+                        if (which == 0) {
+                            exportSignInventory(survey);
+                        } else {
+                            runDetectionCsvExport(survey);
+                        }
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show();
+            return;
+        }
+        runDetectionCsvExport(survey);
+    }
 
+    /** Export {@code signs.json} - one row per unique physical sign. */
+    private void exportSignInventory(SurveyData survey) {
+        ProgressDialog progressDialog = new ProgressDialog(requireContext());
+        progressDialog.setTitle("Exporting Sign Inventory");
+        progressDialog.setMessage("Converting signs to CSV...");
+        progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        progressDialog.setMax(100);
+        progressDialog.setCancelable(false);
+        progressDialog.show();
+
+        Data inputData = new Data.Builder()
+                .putString(SignInventoryCsvWorker.KEY_SURVEY_ID, survey.getSurveyId())
+                .putString(SignInventoryCsvWorker.KEY_SURVEY_NAME, survey.getSurveyName())
+                .build();
+
+        OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(SignInventoryCsvWorker.class)
+                .setInputData(inputData)
+                .build();
+
+        WorkManager wm = WorkManager.getInstance(requireContext());
+        wm.enqueue(request);
+        wm.getWorkInfoByIdLiveData(request.getId())
+                .observe(getViewLifecycleOwner(), info -> {
+                    if (info == null) return;
+                    if (info.getState() == WorkInfo.State.RUNNING) {
+                        Data progress = info.getProgress();
+                        progressDialog.setProgress(
+                                progress.getInt(SignInventoryCsvWorker.KEY_PROGRESS, 0));
+                        int rows = progress.getInt(SignInventoryCsvWorker.KEY_SIGN_COUNT, 0);
+                        if (rows > 0) {
+                            progressDialog.setMessage("Wrote " + rows + " signs...");
+                        }
+                    } else if (info.getState() == WorkInfo.State.SUCCEEDED) {
+                        progressDialog.dismiss();
+                        String csvPath = info.getOutputData()
+                                .getString(SignInventoryCsvWorker.KEY_CSV_PATH);
+                        int count = info.getOutputData()
+                                .getInt(SignInventoryCsvWorker.KEY_SIGN_COUNT, 0);
+                        if (csvPath != null) {
+                            Toast.makeText(requireContext(),
+                                    "Exported " + count + " unique signs",
+                                    Toast.LENGTH_SHORT).show();
+                            shareDetectionsCsv(new File(csvPath));
+                        }
+                    } else if (info.getState() == WorkInfo.State.FAILED) {
+                        progressDialog.dismiss();
+                        String error = info.getOutputData()
+                                .getString(SignInventoryCsvWorker.KEY_ERROR);
+                        Toast.makeText(requireContext(),
+                                "Export failed: " + (error != null ? error : "unknown error"),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+    }
+
+    /** Export {@code detections.json} - one row per detection at image capture. */
+    private void runDetectionCsvExport(SurveyData survey) {
         ProgressDialog progressDialog = new ProgressDialog(requireContext());
         progressDialog.setTitle("Exporting Detections");
         progressDialog.setMessage("Converting detections to CSV...");

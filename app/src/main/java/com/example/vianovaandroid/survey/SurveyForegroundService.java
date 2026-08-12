@@ -758,6 +758,19 @@ public class SurveyForegroundService extends LifecycleService {
 
                 latestDetections = (dets != null) ? dets : Collections.<Detection>emptyList();
 
+                // Feed the sign inventory from the live stream, not from image
+                // capture. Done here rather than in the fragment so tracking keeps
+                // running with the screen off or the app backgrounded, and so it
+                // works when image capture is disabled entirely.
+                try {
+                    SurveyManager.getInstance(getApplicationContext())
+                            .trackDetections(latestDetections,
+                                    currentLatitude, currentLongitude,
+                                    System.currentTimeMillis());
+                } catch (Throwable t) {
+                    Log.e(TAG, "Sign tracking failed for this frame", t);
+                }
+
                 // Log once on first processed frame (proves pipeline is alive)
                 // and every 100 frames thereafter as a heartbeat. Skip all the
                 // empty-detection frames in between to keep logs clean.

@@ -1,5 +1,6 @@
 package com.example.vianovaandroid.survey;
 
+import com.example.vianovaandroid.settings.CaptureModeInterlock;
 import com.example.vianovaandroid.settings.SettingsKeys;
 
 import android.Manifest;
@@ -25,6 +26,8 @@ import androidx.core.app.ActivityCompat;
 
 import com.example.vianovaandroid.detection.Detection;
 import com.example.vianovaandroid.detection.DetectionMetadata;
+import com.example.vianovaandroid.detection.SignSighting;
+import com.example.vianovaandroid.detection.SignTracker;
 import com.google.android.gms.location.FusedLocationProviderClient;
 import com.google.android.gms.location.LocationCallback;
 import com.google.android.gms.location.LocationRequest;
@@ -113,6 +116,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     // checkAndRecordInterval(), so overloading it would silently change IRI interval
     // segmentation. PCI keeps its own interval and only checkAndTriggerImageCapture reads it.
     private boolean pciMode = false;
+    /** True when this survey runs the sign detector; false in PCI mode or with detection off. */
+    private boolean detectionActive = false;
     /** User-configured PCI spacing in metres. */
     private float pciIntervalMeters = SettingsKeys.DEFAULT_PCI_CAPTURE_INTERVAL;
     /**
@@ -217,6 +222,14 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     @Nullable private IriStreamWriter iriWriter;
     @Nullable private GpsStreamWriter gpsWriter;
     @Nullable private DetectionStreamWriter detectionWriter;
+
+    // ==================== Sign inventory ====================
+    /** Collapses the live detection stream into unique-sign sightings. Null when off. */
+    @Nullable private SignTracker signTracker;
+    @Nullable private SignSightingWriter signSightingWriter;
+    private boolean signInventoryEnabled = true;
+    private int signMinFrames = SettingsKeys.DEFAULT_SIGN_MIN_FRAMES;
+    private float signMergeRadiusM = SettingsKeys.DEFAULT_SIGN_MERGE_RADIUS_M;
     @Nullable private PciStreamWriter pciWriter;
     /**
      * PCI records are written off the main thread. The other stream writers flush from
@@ -588,6 +601,16 @@ public class SurveyManager implements SensorEventListener, LocationListener {
 
         // PCI capture mode - separate interval, own counters, mount metadata.
         this.pciMode = surveyPrefs.getBoolean(SettingsKeys.KEY_PCI_MODE, false);
+        // Resolved through the interlock so this agrees with what ActiveSurveyFragment
+        // hands the foreground service, including for prefs written before the interlock.
+        this.detectionActive = CaptureModeInterlock.isDetectionActive(surveyPrefs);
+        this.signInventoryEnabled = surveyPrefs.getBoolean(
+                SettingsKeys.KEY_SIGN_INVENTORY_ENABLED,
+                SettingsKeys.DEFAULT_SIGN_INVENTORY_ENABLED);
+        this.signMinFrames = surveyPrefs.getInt(
+                SettingsKeys.KEY_SIGN_MIN_FRAMES, SettingsKeys.DEFAULT_SIGN_MIN_FRAMES);
+        this.signMergeRadiusM = surveyPrefs.getFloat(
+                SettingsKeys.KEY_SIGN_MERGE_RADIUS_M, SettingsKeys.DEFAULT_SIGN_MERGE_RADIUS_M);
         this.pciIntervalMeters = surveyPrefs.getFloat(
                 SettingsKeys.KEY_PCI_CAPTURE_INTERVAL,
                 SettingsKeys.DEFAULT_PCI_CAPTURE_INTERVAL);
@@ -680,7 +703,21 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             intervalsFilePath = intervalWriter.getOutputFile();
             iriWriter = new IriStreamWriter(currentSurveyDir);
             gpsWriter = new GpsStreamWriter(currentSurveyDir);
-            detectionWriter = new DetectionStreamWriter(currentSurveyDir);
+            // Only opened when the detector will actually run. A PCI survey has detection
+            // forced off upstream, so an unconditional open left an empty detections.jsonl
+            // behind - and the upload path treats that file's existence as "this survey
+            // recorded signs". Gating it here keeps the two pipelines separate on disk.
+            if (detectionActive) {
+                detectionWriter = new DetectionStreamWriter(currentSurveyDir);
+                // Same gate as detections.jsonl: only open the file when something
+                // will actually write to it, so its presence stays meaningful.
+                if (signInventoryEnabled) {
+                    signSightingWriter = new SignSightingWriter(currentSurveyDir);
+                    signTracker = new SignTracker(currentSurveyId,
+                            SignTracker.DEFAULT_GAP_MS, signMergeRadiusM, signMinFrames);
+                    signTracker.setSightingListener(this::onSignSightingClosed);
+                }
+            }
             if (pciMode) {
                 pciWriter = new PciStreamWriter(currentSurveyDir);
                 pciExecutor = Executors.newSingleThreadExecutor();
@@ -700,6 +737,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             iriWriter = null;
             gpsWriter = null;
             detectionWriter = null;
+            signSightingWriter = null;
+            signTracker = null;
             pciWriter = null;
             if (pciExecutor != null) {
                 pciExecutor.shutdownNow();
@@ -1057,6 +1096,61 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         }
     }
 
+    // ==================== Sign inventory API ====================
+
+    /**
+     * Feed one analyzed frame into the sign tracker.
+     *
+     * <p>Called from the foreground service's detection executor on <b>every</b>
+     * analyzed frame, including frames with no detections - empty calls are what
+     * let sightings time out and close. This is deliberately independent of image
+     * capture: {@link #logDetection} only records signs that happen to coincide
+     * with a saved still, which misses every sign between capture points.
+     *
+     * @param detections detections from this frame (may be empty)
+     * @param latitude   vehicle latitude at frame time
+     * @param longitude  vehicle longitude at frame time
+     * @param nowMs      frame timestamp, epoch ms
+     */
+    public void trackDetections(@NonNull List<Detection> detections,
+                                double latitude, double longitude, long nowMs) {
+        if (!isRecording || isPaused) return;
+        SignTracker tracker = signTracker;
+        if (tracker == null) return;
+        tracker.update(detections, latitude, longitude, nowMs);
+    }
+
+    /**
+     * Close every open sighting. Called on pause and at survey stop so a sign in
+     * view at that moment is still recorded rather than dropped.
+     */
+    public void flushSignTracker() {
+        SignTracker tracker = signTracker;
+        if (tracker != null) {
+            tracker.flush();
+        }
+    }
+
+    /**
+     * Unique physical signs confirmed so far. Drives the HUD; {@code signs.json},
+     * rebuilt from {@code sign_sightings.jsonl} at finalize, is authoritative.
+     */
+    public int getUniqueSignCount() {
+        SignTracker tracker = signTracker;
+        return tracker != null ? tracker.getUniqueSignCount() : 0;
+    }
+
+    /** Persist a closed sighting. Runs on whichever thread closed it. */
+    private void onSignSightingClosed(@NonNull SignSighting sighting) {
+        SignSightingWriter writer = signSightingWriter;
+        if (writer == null) return;
+        try {
+            writer.writeSighting(sighting);
+        } catch (IOException e) {
+            Log.e(TAG, "Failed to stream sign sighting", e);
+        }
+    }
+
     /**
      * @return defensive copy of all detections logged for the current survey.
      */
@@ -1301,6 +1395,9 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         iriWindowDistanceM = 0f;
         resetIriWindowState();
         savePartialIntervalIfNeeded();
+        // Close signs still in view: the vehicle has stopped, so nothing more will
+        // be added to them and a resume should start fresh sightings.
+        flushSignTracker();
 
         Log.d(TAG, auto ? "Survey auto-paused" : "Survey paused");
         if (surveyLogger != null) {
@@ -2196,6 +2293,18 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         if (detectionWriter != null) {
             detectionWriter.close();
             detectionWriter = null;
+        }
+        // Flush before closing, or a sign still in view at survey stop is lost.
+        if (signTracker != null) {
+            signTracker.flush();
+            signTracker.setSightingListener(null);
+            signTracker = null;
+        }
+        if (signSightingWriter != null) {
+            Log.d(TAG, "Sign sighting writer closed: "
+                    + signSightingWriter.getSightingsWritten() + " sightings");
+            signSightingWriter.close();
+            signSightingWriter = null;
         }
         // Drain queued PCI records before closing the writer, or the tail of the survey is lost.
         if (pciExecutor != null) {

@@ -8,7 +8,7 @@ Guidance for AI agents (and humans) updating this repo.
 **Product:** Paveagent — road condition survey. Theme: mint + linen Material Design.  
 **Docs:** Read this first, then `README.md` (features + changelog). Prefer **code** when docs conflict.
 
-**Current product version (README):** 1.4.0 — PCI capture mode (local working tree; may not be pushed yet).  
+**Current product version (README):** 1.5.0 — road sign inventory (local working tree; may not be pushed yet).  
 **`app/build.gradle` `versionName`:** still `"1.0"` — update both when releasing.
 
 ---
@@ -21,6 +21,9 @@ Field surveyors mount a phone in a vehicle. One survey session can:
 2. Capture **distance-interval stills** (standard mode) with GPS in filenames.
 3. Optionally record **continuous video** via a foreground service (survives background / screen-off).
 4. Optionally run on-device **UAE road-sign YOLO** (TFLite) with live overlay + JSONL + post-survey video overlay.
+   Detection both **locates and classifies** into 82 UAE sign types in one pass — it reads sign
+   *type*, never sign *contents* (no OCR: a speed-limit sign is one class, the number is not read).
+   The live stream also feeds a **unique-sign inventory** (`signs.json`).
 5. Optionally run **PCI capture mode** — high-res stills + GPS EXIF + `pci.jsonl` for backend Pavement Condition Index (same drive as eIRI; video + detection forced off).
 6. Persist locally with **crash recovery**, then upload toward **PaveAgent backend + Supabase Storage**.
 
@@ -49,7 +52,8 @@ SplashActivity → MainActivity (fragment host)
          ▼            ▼                            ▼
    JSONL stream    SurveyPersistence /         YoloDetector (+ overlay)
    writers         SurveyRecoveryManager       DetectionStreamWriter
-   (+ PciStreamWriter in PCI mode)
+   (+ PciStreamWriter in PCI mode)           SignTracker → SignSightingWriter
+                                             (fed from analyzeFrame, in the FGS)
                       │
                       ▼
          Room + {externalFilesDir}/surveys/<id>/
@@ -71,10 +75,16 @@ SplashActivity → MainActivity (fragment host)
 | Active survey HUD / FGS bind | `ui/survey/ActiveSurveyFragment.java` | Thin client; forces video/detection off when PCI on. |
 | Finalize + crash recovery | `survey/SurveyPersistence.java` | Shared completed / recovered paths. |
 | Startup recovery | `survey/SurveyRecoveryManager.java` | From `ViaNovaApp.onCreate`. |
-| Settings keys | `SettingsActivity.java` | Public `KEY_*` constants. Prefs file: `"survey_settings"`. |
+| Settings keys | `settings/SettingsKeys.java` | All `KEY_*` + defaults. Prefs file: `"survey_settings"`. Pinned by `SettingsKeysTest` — changing a string silently resets that setting for existing users. |
+| Settings UI | `ui/settings/*SettingsFragment.java` | One fragment per section (capture / detection / roughness / autopause / storage), not one Activity. |
 | Backend API | `data/PaveAgentApiClient.java` | checkIn → upload → notify → finish. |
 | Storage / upload | `data/SupabaseClient.java` | Prefer new backend ops on API client. |
-| Detection | `detection/YoloDetector.java` | Needs `assets/models/road_signs.tflite`. |
+| Capture-mode interlock | `settings/CaptureModeInterlock.java` | **Single owner** of "PCI and detection are never both on". Both settings switches write through it; `isDetectionActive()` resolves legacy prefs where both are true (PCI wins). |
+| Detection | `detection/YoloDetector.java` | Needs `assets/models/road_signs.tflite`. Letterboxes input; input size read from the model. |
+| Detections upload | `data/SupabaseClient.java` (`uploadSurveyDetections` and friends) | `survey_detections` table. Chunked bulk upsert, chained after images via `finishWithDetections`. Never runs for a PCI survey. |
+| Sign sighting lifecycle | `detection/SignTracker.java` | Fed from `analyzeFrame`, **not** from image capture. |
+| Sign merge rule | `detection/SignInventory.java` | Pure/JVM-testable. Used live (HUD) **and** at finalize — keep them one implementation. |
+| Sign sighting log | `survey/SignSightingWriter.java` | `sign_sightings.jsonl`. |
 | Video box overlay | `worker/VideoOverlayWorker` + `video/*` | After save if video exists. |
 | ZIP export | `worker/ImageZipWorker`, `worker/VideoZipWorker` | History; PCI ZIP includes `pci.jsonl` + `manifest.json`. |
 
@@ -87,7 +97,8 @@ app/src/main/java/com/example/vianovaandroid/
   ViaNovaApp.java                 # Application; crash checkpoint + recovery
   SplashActivity.java             # LAUNCHER
   MainActivity.java               # Fragments + permissions
-  SettingsActivity.java           # All KEY_* prefs
+  settings/SettingsKeys.java      # All KEY_* prefs + defaults (pinned by test)
+  ui/settings/                    # One fragment per settings section
   CalibrationActivity.java
   SurveyHistoryActivity.java / SurveyDetailActivity.java
   survey/                         # Runtime + persistence
@@ -95,9 +106,14 @@ app/src/main/java/com/example/vianovaandroid/
     SurveyForegroundService.java
     SurveyPersistence.java / SurveyRecoveryManager.java / SurveySessionWriter.java
     PciStreamWriter.java          # pci.jsonl
+    SignSightingWriter.java       # sign_sightings.jsonl
     GpsStreamWriter / IriStreamWriter / IntervalStreamWriter / DetectionStreamWriter
     SurveyCatalog / SurveyJsonlMerger / SurveyStorageTips / ...
   detection/                      # YOLO TFLite + overlays
+    YoloDetector.java             # letterbox preprocess; input size read from model
+    SignTracker.java              # per-frame detections → sightings
+    SignInventory.java            # merge rule (pure, JVM-testable)
+    SignSighting.java / SignInstance.java
   video/                          # MediaCodec/EGL overlay pipeline
   worker/                         # WorkManager
   data/                           # Room, PaveAgentApiClient, SupabaseClient
@@ -140,6 +156,8 @@ Stale docs removed on purpose (`ANDROID_INTEGRATION.md`, `GPS_FIXES_README.md`, 
 | `summary.json` | **Finalized marker** — recovery skips if present |
 | `intervals.jsonl`, IRI/GPS/detection JSONL | Streaming durability |
 | `pci.jsonl` | PCI only — one record per saved still |
+| `sign_sightings.jsonl` | One record per closed sign sighting (streamed, durable) |
+| `signs.json` | **Derived** inventory — one row per unique physical sign |
 | `images/`, `videos/` | Media (raw vs processed MP4 naming matters for recovery) |
 | `*.kml` | GPS track |
 
@@ -203,6 +221,49 @@ Defaults are LCMS-aligned. Formula/default changes need field-validation notes i
 - Live UI: `DetectionOverlayView`; post: `VideoOverlayWorker` + `DetectionTimeline`
 - Do not commit training artifacts (`best.pt`, `venv*`) — gitignored
 
+### Preprocessing contract (v1.5.0)
+
+- Input is **letterboxed** (aspect preserved, padded with Ultralytics' `114,114,114` grey), not
+  stretched. Boxes are mapped back out of the padding in `postprocessOutputs`. Do not "simplify"
+  this back to a plain `drawBitmap` to the full square — that reintroduces ~1.78× horizontal
+  squash on a 16:9 frame, which the model was never trained on.
+- **Input size is read from the model's input tensor**, not hardcoded. A re-export at
+  `imgsz=416`/`640` is an asset swap plus a `DetectionBenchmark` run — no Java change.
+  `DEFAULT_INPUT_SIZE` (320) is only the fallback when the shape is unreadable.
+- `classes.txt` order **is** the contract. A reordered list yields a model that is confidently and
+  completely wrong, with no error anywhere.
+
+### Sign inventory (v1.5.0)
+
+- Fed from `SurveyForegroundService.analyzeFrame` → `SurveyManager.trackDetections`. **Never** from
+  image capture: that was the pre-1.5.0 bug — detections were logged only when a still was captured,
+  so signs between capture points were lost and an image-capture-off survey logged nothing.
+- Two levels: **sighting** (one continuous look) → **sign instance** (same class within the merge
+  radius, time ignored, so a return pass increments `sightingCount` instead of adding a row).
+- `SignInventory.merge` is the single merge rule — the live HUD count and `signs.json` both call it.
+- Sightings below `KEY_SIGN_MIN_FRAMES` are discarded. This is the false-positive filter, and the
+  reason the detector threshold can be lowered without flooding the inventory.
+- No inventory in PCI mode (detection is force-disabled there). Intentional.
+
+### Detection vs PCI: one mode at a time
+
+The exclusion is enforced at **three** independent layers. Do not collapse them into one — each
+covers a case the others cannot:
+
+1. **Preference write** — `CaptureModeInterlock` turns the other flag off in the same
+   `SharedPreferences.Editor` commit, so both can never be true on disk. Pinned by
+   `CaptureModeInterlockTest`.
+2. **Recording** — `SurveyManager.startSurvey` resolves `detectionActive` through the interlock and
+   only then opens `DetectionStreamWriter`. A PCI survey folder has no `detections.jsonl` at all.
+3. **Upload** — `uploadSurveyDetections` short-circuits when the survey's own `metadata.json` says
+   `pciMode: true`. Reads the survey's recorded mode, **never** the current preference: what matters
+   is how that survey was captured, not what the toggle says today.
+
+`ActiveSurveyFragment` (~`:335`) and `SurveyForegroundService` (~`:351`) still force detection off
+when PCI is on. With the interlock those should never fire — treat the
+`"PCI mode - forcing video and detection off"` warning in logcat as a canary that something wrote
+the prefs directly instead of going through `CaptureModeInterlock`.
+
 ---
 
 ## 8. Networking & backend
@@ -221,7 +282,77 @@ Defaults are LCMS-aligned. Formula/default changes need field-validation notes i
 
 `BACKEND_API_URL` is still `http://localhost:8001` (TODO). Cleartext allowed. Prefer `setBackendUrl` / careful constant updates.
 
+### Supabase tables written by this app
+
+| Table | Written by | Notes |
+|-------|-----------|-------|
+| `survey` | `mobile_insert_survey` RPC | Returns the bare integer id as the body. That `surveyDbId` is the FK every child table uses. |
+| `survey_images` | `insertSurveyImageRecord` | Upsert on `(survey_id, filename)`. PCI surveys additionally fill `compass_heading` + `metadata` jsonb from `pci.jsonl`. |
+| `survey_detections` | `insertSurveyDetectionRows` | Road signs only. Upsert on `(survey_id, frame_number, class_id, detected_at)`. Never written for a PCI survey. |
+| _(none)_ | — | **`signs.json` / `sign_sightings.jsonl` have no upload path.** The unique-sign inventory is device-local + CSV export only; it needs a `survey_signs` table first. |
+
+Schema verified against the live project (2026-08-12): `survey_detections` columns match
+`toDetectionRow()` exactly, `survey_detections_unique_row` matches the `on_conflict` string, and
+`anon` holds INSERT + UPDATE + SELECT. The table had **0 rows** at that check — the path is
+statically correct but has never landed a row from a device. Treat it as unproven until it does.
+
+Upload order is **survey row → images → detections**, chained in `uploadSurveyDataWithoutAuth`
+(~`:617`) through `finishWithDetections`. Detections run last and never in parallel, so every
+`image_reference` they carry already has its `survey_images` row.
+
+Images and detections are both **best-effort**: either can fail without failing the survey upload,
+because the survey row is already committed and `HistoryFragment` needs the returned `id` to mark
+the survey uploaded. Failures land in the survey's own `survey.log` via `logToSurvey`.
+
+#### PostgREST gotchas that cost real debugging time
+
+- **Every object in a bulk insert array must have the identical key set.** Omitting a key on one
+  row (e.g. a detection with no `image_reference`) fails the *whole* chunk with
+  `PGRST102 "All object keys must match"`. `toDetectionRow` therefore writes `JSONObject.NULL`
+  rather than skipping a key — note `JSONObject.put(key, null)` **removes** the key, so nulls must
+  be `JSONObject.NULL` explicitly.
+- **An upsert needs SELECT on the table for the inserting role.** `ON CONFLICT` has to read the
+  conflicting row, so with `Prefer: resolution=merge-duplicates` a plain insert succeeds while
+  every retry dies with `42501 new row violates row-level security policy`. `survey_detections`
+  grants `anon` SELECT for exactly this reason, matching `survey_images`.
+- **Chunk size is 500 rows** (~125 KB), bounded by the 30 s OkHttp timeouts. Chunks are sent
+  serially by index recursion (`uploadNextDetectionChunk`), mirroring `uploadNextImage`; a failed
+  chunk is tallied and skipped, never aborting the rest.
+
 **Secrets:** live in `SupabaseClient` (and Maps key in manifest). Never copy into markdown or logs. Rotate in source only.
+
+**The anon key ships inside the APK.** Anyone who downloads the app has it, so *every* table
+reachable by the `anon` role via PostgREST is world-readable unless RLS says otherwise. When adding
+a table the app writes to, enable RLS and grant `anon` only the verbs it needs — and never assume a
+table is private because no UI exposes it.
+
+### RLS state (migration `enable_rls_on_exposed_tables`, 2026-08-12)
+
+Every table in `public` now has RLS enabled. Two deliberate shapes:
+
+| Shape | Tables | Meaning |
+|-------|--------|---------|
+| RLS + policies | `survey`, `survey_images`, `survey_detections`, … | `anon` has exactly the verbs the app needs |
+| RLS + **no** policies | `users`, `user_sessions`, `login_attempts`, `analysis_tasks`, `survey_gis_assets`, `survey_sensor_archives` | Deny-all through PostgREST. Intentional — not an oversight |
+
+The second group previously had RLS **disabled**, meaning the shipped anon key could read and write
+them; `user_sessions` holds `access_token` / `refresh_token`.
+
+The "RLS enabled, no policy" linter INFO on those tables is the desired end state. **Do not
+"fix" it by adding permissive policies** — that re-opens the hole. Add a policy only when a real
+PostgREST consumer appears, scoped to that consumer.
+
+Safe because the `AMH Tech/paveagent` backend reaches these tables over a direct Postgres
+connection (`api/core/database.py`, SQLAlchemy + `DATABASE_URL`) as `postgres`, which has
+`rolbypassrls` and is the table owner with `force_rls = false`. RLS does not apply to it. Should the
+backend ever move to PostgREST or a non-owner role, these tables go dark and will need policies.
+
+Still open, pre-existing, not addressed here:
+- `survey_public` view is `SECURITY DEFINER` (linter ERROR).
+- `mobile_insert_survey` / `mobile_set_survey_images` are `SECURITY DEFINER` and `anon`-executable.
+  This is **by design** — it is how the app uploads without sign-in — but it means the RPC bodies
+  are the real trust boundary for uploads. Validate inputs there, not in the app.
+- Auth leaked-password protection is disabled.
 
 Sibling backends (workspace): `AMH Tech/paveagent`, `AMH Tech/pci_test/PCI-Calculation-API` (expects high-res stills; does its own homography — app only records mount metadata).
 
@@ -237,7 +368,8 @@ Prefs name: `"survey_settings"` (private `PREFS_SURVEY_SETTINGS`). Reuse public 
 | `KEY_IRI_INTERVAL_METERS` | eIRI distance window |
 | `KEY_PCI_MODE` / `KEY_PCI_CAPTURE_INTERVAL` / `KEY_PCI_MOUNT_HEIGHT_M` / `KEY_PCI_MAX_RESOLUTION` | PCI (defaults: off, 3.0 m, 1.4 m, max-res off) |
 | `KEY_ENABLE_IMAGE_CAPTURE` / `KEY_ENABLE_VIDEO` / `KEY_ENABLE_VIDEO_AUDIO` / `KEY_VIDEO_QUALITY` | Capture toggles |
-| `KEY_ENABLE_DETECTION` / `KEY_SHOW_CONFIDENCE` / `KEY_MIN_CONFIDENCE` | Detection |
+| `KEY_ENABLE_DETECTION` / `KEY_SHOW_CONFIDENCE` / `KEY_MIN_CONFIDENCE` | Detection. **Never write `KEY_ENABLE_DETECTION` or `KEY_PCI_MODE` directly** — go through `CaptureModeInterlock`, which clears the other in the same commit. Read via `isDetectionActive()`. |
+| `KEY_SIGN_INVENTORY_ENABLED` / `KEY_SIGN_MIN_FRAMES` / `KEY_SIGN_MERGE_RADIUS_M` | Sign inventory (defaults: on, 3 frames, 25 m). Gated by `KEY_ENABLE_DETECTION`. |
 | `KEY_AUTO_PAUSE_ENABLED` / `KEY_AUTO_PAUSE_DWELL_SECONDS` / `KEY_AUTO_PAUSE_RESUME_SPEED_KMH` | Auto-pause |
 | `KEY_VEHICLE_TYPE`, `KEY_SPEED_MIN`, `KEY_SPEED_MAX` | IRI gate / multipliers |
 | `KEY_IRI_ALPHA`, `KEY_IRI_BETA`, `KEY_NOISE_THRESHOLD`, `KEY_IRI_CALIBRATION_FACTOR`, `KEY_IRI_BASELINE_OFFSET`, `KEY_GRAVITY_FILTER_ALPHA` | IRI calibration |
@@ -294,9 +426,18 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 - Backend URL still localhost.
 - TFLite asset required even if detection is off / PCI forces it off.
 - `PaveAgentApiClient.finishSurvey` has **no call site**; `notifyImageUpload` is used from Supabase upload path.
-- `SupabaseClient.SURVEY_IMAGES_HAS_PCI_COLUMNS = false` until migration adds `compass_heading` + `metadata` on `survey_images`. Flipping early → PostgREST 400s swallowed → silent row loss.
+- `SupabaseClient.SURVEY_IMAGES_HAS_PCI_COLUMNS` is now **`true`** — `compass_heading` + `metadata` are live on `survey_images`. (This doc previously said `false`.) The original warning still stands for any future column: flipping such a flag before the migration lands → PostgREST 400s swallowed by per-row error handling → silent row loss.
+- **A failed detections upload cannot be retried from the UI.** `finishWithDetections` reports success so the survey row still gets marked uploaded, and `HistoryFragment` then renders a disabled `"SENT"` button (`:429-432`). So a chunk that times out strands those detections on the device permanently, with only a `survey.log` line as evidence — and the `survey_detections` unique index that makes retries idempotent is currently unreachable. Same reason surveys uploaded before `survey_detections` existed will never backfill. Fixing this needs a re-upload affordance, not a change to the upload code.
+- `survey_detections` is readable by `anon`, i.e. by anyone holding the publishable key compiled into the APK. Required for the upsert (see §8) and consistent with `survey_images`, but it is a real exposure. A `SECURITY DEFINER` RPC like `mobile_insert_survey` is the way out if that becomes unacceptable.
+- `uploadSurveyDataWithAuth` (the JWT path, ~`:791`) uploads images but **not** detections. It has no UI call site today; route it through `finishWithDetections` if that ever changes.
 - `handleAccelerometerReading` hits SharedPreferences ~50 Hz — do not copy that pattern.
 - Most JSONL writers flush on main (location `getMainLooper()`); **`PciStreamWriter` does not**.
+- `detections.jsonl` is a **per-image** log (rows written only at image capture), not a per-frame or
+  per-sign log. The sign inventory deliberately does not use it — see `sign_sightings.jsonl`.
+- `DetectionMetadata.frameNumber` is a running detection counter, not a frame id; detections from
+  one frame get different values. Group by `timestamp` instead.
+- PCI mode produces no sign inventory (detection is force-disabled there). Intentional.
+- `signs.json` has no upload path yet — needs a `survey_signs` table first. `survey_detections` is the working precedent: table + unique index + insert/update/select policies for `anon`, then a chunked serial upsert chained off `finishWithDetections`.
 - PCI design doc under `pci_mobile_app/` proposed a separate Kotlin/Camera2 app — **rejected**; PCI mode lives here instead.
 
 ---
@@ -304,10 +445,29 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 ## 14. Change playbooks
 
 ### Add a setting
-1. `KEY_*` + default in `SettingsActivity`
-2. UI in `activity_settings.xml` + `strings.xml`
+1. `KEY_*` + default in `settings/SettingsKeys.java`, and pin it in `SettingsKeysTest`
+2. UI in the matching `fragment_settings_*.xml` + wiring in its `*SettingsFragment` + `strings.xml`
 3. Read where behavior lives (`SurveyManager` / FGS / ActiveSurveyFragment)
 4. README changelog if user-visible
+
+### Change the sign inventory
+1. Sighting lifecycle / association → `detection/SignTracker.java`
+2. Merge rule → `detection/SignInventory.java` **only**; the HUD count and `signs.json` both
+   call it, so a change in one place is a change in both (that is the point)
+3. Record shape → `SignSighting` / `SignInstance` **and** `SignInventoryCsvWorker` columns
+4. Never feed the tracker from image capture — that is the bug v1.5.0 fixed
+
+### Change what lands in `survey_detections`
+1. Column shape → `SupabaseClient.toDetectionRow` **and** the Supabase migration. Keep the key set
+   uniform across rows (PGRST102, §8)
+2. If you add a column to the unique index, change `DETECTIONS_ENDPOINT`'s `on_conflict` list to
+   match — a mismatch is a 400 on every chunk, not a silent degrade
+3. `loadDetectionRows` reads `detections.jsonl` first and falls back to `detections.json`; both
+   paths must produce the same rows
+4. `toDetectionRow` / `loadDetectionRows` are package-private **on purpose** — they are the only
+   JVM-testable seam into the upload (`SurveyDetectionRowTest`). Do not make them private
+5. Verify against the live table with curl before trusting a device run; RLS and PostgREST body
+   rules fail in ways unit tests cannot see
 
 ### Change export / metadata
 1. Writers + `SurveyPersistence` (completed **and** recovered)
@@ -360,6 +520,26 @@ This app is the **field capture** client; heavy crack/PCI analytics run server-s
 - [ ] History export still shares via FileProvider
 - [ ] No new secrets in docs; backend URL known for non-local tests
 
+### Sign inventory
+- [ ] With **image capture off**, driving past signs still fills `sign_sightings.jsonl` (this is the
+      exact case that logged nothing before v1.5.0)
+- [ ] `signs.json` row count matches physical signs, not frames or images
+- [ ] Out-and-back drive: each sign appears once, `sightingCount: 2`
+- [ ] No `signs.json` entry has `totalFrameCount` below `KEY_SIGN_MIN_FRAMES`
+- [ ] Screen off mid-drive: sightings keep accumulating (tracking is service-owned)
+- [ ] Force-stop recovery rebuilds `signs.json` with the same count as a clean run
+- [ ] Overlay boxes still land on signs after the letterbox change
+
+### Detections upload / mode interlock
+- [ ] `adb shell run-as com.example.vianovaandroid cat shared_prefs/survey_settings.xml | grep -E 'pci_mode_enabled|enable_detection'` — never both `true`, whichever switch you toggle
+- [ ] Both mode switches are greyed out while a survey is recording
+- [ ] Detection survey → `survey_detections` row count matches `wc -l detections.jsonl` **and** the "EXPORT DETECTIONS (CSV)" count
+- [ ] `image_reference` joins: `select count(*) from survey_detections d join survey_images i on i.survey_id = d.survey_id and i.filename = d.image_reference where d.survey_id = NN`
+- [ ] PCI survey → `detections.jsonl` does **not** exist on device, `survey_detections` count is 0, and `survey.log` shows `DETECTIONS skipped -- PCI survey`
+- [ ] PCI survey still fills `survey_images.compass_heading` + `metadata` (the two pipelines stay separate, not merely quiet)
+- [ ] Airplane mode after the survey row inserts → `DETECTIONS 0/R ... failed: rows 0-499 (...)` in `survey.log`, survey still marked uploaded, no crash
+- [ ] Logcat filter: `adb logcat -s SupabaseClient:D SurveyLogger:D | grep -i detection`
+
 ### PCI-specific
 - [ ] Logcat: PCI bind, still ≥ ~3000 px wide, no VideoCapture / ImageAnalysis
 - [ ] JPEG: GPS EXIF present, landscape, size matches on-device (no re-encode)
@@ -371,4 +551,8 @@ This app is the **field capture** client; heavy crack/PCI analytics run server-s
 
 ---
 
-*Last refreshed against local working tree including PCI capture mode (README v1.4.0) on top of origin/main @ PR #11 (detection, video overlay, persistence/recovery, auto-pause, IRI calibration).*
+*Last refreshed against local working tree including PCI capture mode (README v1.4.0), the sign inventory (v1.5.0), and the `survey_detections` upload + PCI/detection interlock, on top of origin/main @ PR #11 (detection, video overlay, persistence/recovery, auto-pause, IRI calibration).*
+
+*Device verification of the detections upload is still outstanding — it is proven by unit tests at
+the parsing/mapping end and by curl against the live table at the wire end, but the on-device
+CameraX → `detections.jsonl` → upload chain has not been run.*

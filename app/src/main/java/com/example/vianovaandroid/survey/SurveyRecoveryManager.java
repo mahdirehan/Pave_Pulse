@@ -82,6 +82,12 @@ public final class SurveyRecoveryManager {
             if (pciLines > 0) return true;
         }
 
+        // A short drive past a few signs produces no intervals and no images, but the
+        // sign inventory is still the point of that survey - don't discard it.
+        int signLines = SurveyJsonlMerger.countJsonlLines(
+                new File(surveyDir, SignSightingWriter.FILE_NAME));
+        if (signLines > 0) return true;
+
         File imagesDir = new File(surveyDir, "images");
         if (imagesDir.exists()) {
             File[] images = imagesDir.listFiles();
