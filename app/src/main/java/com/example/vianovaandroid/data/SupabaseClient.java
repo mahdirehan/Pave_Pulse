@@ -1,6 +1,9 @@
 package com.example.vianovaandroid.data;
 
+import com.example.vianovaandroid.detection.DetectionMetadata;
 import com.example.vianovaandroid.survey.SurveyJsonlMerger;
+import com.google.gson.Gson;
+import com.google.gson.stream.JsonReader;
 
 import android.content.Context;
 import android.os.Looper;
@@ -32,8 +35,11 @@ import java.io.IOException;
 import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -54,6 +60,14 @@ public class SupabaseClient {
     private final Context context;
     private final OkHttpClient client;
     private final Handler mainHandler;
+
+    /**
+     * Client survey ids with an upload currently running. Static because callers construct a
+     * fresh {@link SupabaseClient} per screen, and two screens uploading the same survey collide
+     * exactly like two taps on one screen do.
+     */
+    private static final Set<String> uploadsInFlight =
+            Collections.synchronizedSet(new HashSet<>());
     
     // Supabase Configuration - Updated via MCP integration
     private static final String SUPABASE_URL = "https://avqlakqdqmjfwwpvklep.supabase.co";
@@ -440,7 +454,39 @@ public class SupabaseClient {
     public void uploadSurveyData(SurveyData surveyData, SupabaseCallback callback) {
         // Anon-key upload via the mobile_insert_survey RPC; no sign-in required. A signed-in
         // user can still take the JWT path through uploadSurveyDataWithAuth directly.
-        uploadSurveyDataWithoutAuth(surveyData, callback);
+        final String surveyId = surveyData.getSurveyId();
+
+        // A second tap on UPLOAD while the first is still running used to start a whole second
+        // upload: two payloads, two image batches. The RPC upsert kept the row clean, but the
+        // second attempt re-sent an object already in storage and came back 403, which surfaced
+        // as "0/1 images uploaded" for a survey that had in fact uploaded fine. Rejecting the
+        // overlap here covers every caller, not just the button that happened to be tapped.
+        if (surveyId != null && !uploadsInFlight.add(surveyId)) {
+            Log.w(TAG, "Upload already in flight for " + surveyId + ", ignoring duplicate request");
+            logToSurvey(surveyId, "UPLOAD skipped -- one is already running for this survey");
+            callback.onError("Upload already in progress");
+            return;
+        }
+
+        uploadSurveyDataWithoutAuth(surveyData, new SupabaseCallback() {
+            @Override
+            public void onSuccess(JSONObject result) {
+                release();
+                callback.onSuccess(result);
+            }
+
+            @Override
+            public void onError(String message) {
+                release();
+                callback.onError(message);
+            }
+
+            private void release() {
+                if (surveyId != null) {
+                    uploadsInFlight.remove(surveyId);
+                }
+            }
+        });
     }
 
     public void uploadSurveyDataWithoutAuth(SurveyData surveyData, SupabaseCallback callback) {
@@ -570,13 +616,21 @@ public class SupabaseClient {
                                 logToSurvey(surveyData.getSurveyId(),
                                         "UPLOAD ok -- supabase survey id " + surveyDbId);
 
-                                // Trigger image upload
-                                File imagesDir = new File(context.getExternalFilesDir(null), "surveys/" + surveyData.getSurveyId() + "/images");
+                                // Trigger image upload, then detections. Detections run after
+                                // images (never in parallel) so every image_reference they
+                                // carry already has its survey_images row.
+                                final File surveyDir = new File(context.getExternalFilesDir(null),
+                                        "surveys/" + surveyData.getSurveyId());
+                                File imagesDir = new File(surveyDir, "images");
+                                // The survey's own recorded mode, not the current preference:
+                                // what matters is how this survey was captured.
+                                final boolean wasPciSurvey = expandedMetadata.optBoolean("pciMode", false);
                                 uploadSurveyImages(surveyData.getSurveyId(), surveyDbId, imagesDir, new SupabaseCallback() {
                                     @Override
                                     public void onSuccess(JSONObject result) {
                                         logToSurvey(surveyData.getSurveyId(), "IMAGES ok");
-                                        mainHandler.post(() -> callback.onSuccess(surveyRecord));
+                                        finishWithDetections(surveyData.getSurveyId(), surveyDbId,
+                                                surveyDir, wasPciSurvey, surveyRecord, callback);
                                     }
 
                                     @Override
@@ -584,8 +638,10 @@ public class SupabaseClient {
                                         Log.e(TAG, "Image upload failed: " + message);
                                         logToSurvey(surveyData.getSurveyId(),
                                                 "IMAGES failed -- " + message);
-                                        // Return success for survey upload even if images fail, but log it
-                                        mainHandler.post(() -> callback.onSuccess(surveyRecord));
+                                        // Images are best-effort; the survey row stands and the
+                                        // detections still go up.
+                                        finishWithDetections(surveyData.getSurveyId(), surveyDbId,
+                                                surveyDir, wasPciSurvey, surveyRecord, callback);
                                     }
                                 });
                             } catch (NumberFormatException | JSONException e) {
@@ -730,7 +786,10 @@ public class SupabaseClient {
                                         JSONObject surveyRecord = responseArray.getJSONObject(0);
                                         int surveyDbId = surveyRecord.getInt("id");
                                         
-                                        // Trigger image upload
+                                        // Trigger image upload. Note this JWT path does NOT
+                                        // upload detections - it is unreachable from the UI
+                                        // today. A future caller should route through
+                                        // finishWithDetections(...) like the anon path does.
                                         File imagesDir = new File(context.getExternalFilesDir(null), "surveys/" + surveyData.getSurveyId() + "/images");
                                         uploadSurveyImages(surveyData.getSurveyId(), surveyDbId, imagesDir, new SupabaseCallback() {
                                             @Override
@@ -1759,6 +1818,338 @@ public class SupabaseClient {
         });
     }
 
+    // ==================== Road sign detections ====================
+    //
+    // Deliberately separate from everything above. The PCI pipeline writes pci.jsonl and
+    // lands in survey_images; the detection pipeline writes detections.jsonl and lands in
+    // survey_detections. The two never share a table, a column or a request, and a survey
+    // recorded in one mode uploads nothing for the other.
+
+    /**
+     * Rows per PostgREST array insert.
+     *
+     * <p>{@code SurveyManager.MAX_DETECTIONS} caps a survey at 10,000 detections, so 500
+     * bounds the worst case at 20 sequential requests. A serialized row is roughly 250
+     * bytes, putting a full chunk near 125 KB - comfortably inside the 30 s write timeout
+     * on a weak field connection. Larger chunks push a single body past half a megabyte,
+     * where one timeout costs a fifth of the survey per retry; smaller chunks turn a full
+     * survey into hundreds of serial round-trips.
+     */
+    private static final int DETECTION_CHUNK_SIZE = 500;
+
+    /** Upsert target matches the survey_detections_unique_row index. */
+    private static final String DETECTIONS_ENDPOINT =
+            "/rest/v1/survey_detections?on_conflict=survey_id,frame_number,class_id,detected_at";
+
+    /**
+     * Terminal step of a survey upload: send the road sign detections, then hand the caller
+     * the survey record either way.
+     *
+     * <p>A detection failure must not un-mark the survey - {@code HistoryFragment} reads the
+     * {@code id} out of {@code surveyRecord} to persist upload status, and the survey row and
+     * its images are already in place by this point. Failures are logged to the survey's own
+     * log so they are recoverable after the fact.
+     */
+    private void finishWithDetections(String surveyId, int surveyDbId, File surveyDir,
+                                      boolean pciMode, JSONObject surveyRecord,
+                                      SupabaseCallback callback) {
+        uploadSurveyDetections(surveyId, surveyDbId, surveyDir, pciMode, new SupabaseCallback() {
+            @Override
+            public void onSuccess(JSONObject result) {
+                mainHandler.post(() -> callback.onSuccess(surveyRecord));
+            }
+
+            @Override
+            public void onError(String message) {
+                Log.e(TAG, "Detection upload failed: " + message);
+                logToSurvey(surveyId, "DETECTIONS failed -- " + message);
+                mainHandler.post(() -> callback.onSuccess(surveyRecord));
+            }
+        });
+    }
+
+    /**
+     * Upload every road sign detection recorded for a finished survey into
+     * {@code survey_detections}.
+     *
+     * <p>Sends nothing at all for a PCI survey: that mode never runs the detector, so any
+     * detections file in the folder is a leftover from a previous run of the same survey id
+     * and must not be attributed to this one.
+     *
+     * @param surveyId   client survey id (the folder name), stored as {@code client_survey_id}
+     * @param surveyDbId integer id returned by {@code mobile_insert_survey}
+     * @param surveyDir  {@code surveys/<id>/} - source of detections.jsonl / detections.json
+     * @param pciMode    true when this survey was recorded in PCI mode
+     */
+    public void uploadSurveyDetections(String surveyId, int surveyDbId, File surveyDir,
+                                       boolean pciMode, SupabaseCallback callback) {
+        if (pciMode) {
+            Log.d(TAG, "Skipping detections for " + surveyId + ": PCI survey");
+            logToSurvey(surveyId, "DETECTIONS skipped -- PCI survey");
+            callback.onSuccess(new JSONObject());
+            return;
+        }
+
+        List<JSONObject> rows = loadDetectionRows(surveyDir, surveyId, surveyDbId);
+        if (rows.isEmpty()) {
+            Log.d(TAG, "No detections to upload for " + surveyId);
+            callback.onSuccess(new JSONObject());
+            return;
+        }
+
+        int chunks = (rows.size() + DETECTION_CHUNK_SIZE - 1) / DETECTION_CHUNK_SIZE;
+        Log.d(TAG, "Uploading detections for " + surveyId + ": "
+                + rows.size() + " rows in " + chunks + " chunks");
+        uploadNextDetectionChunk(rows, 0, surveyId,
+                new DetectionUploadTally(rows.size()), callback);
+    }
+
+    /**
+     * Running count of detection rows that did not land, mirroring {@link ImageUploadTally}.
+     * A failed chunk never aborts the rest of the upload; the summary travels to the terminal
+     * callback so a partial result is visible instead of being reported as success.
+     */
+    private static final class DetectionUploadTally {
+        final int total;
+        int uploaded;
+        final List<String> failures = new ArrayList<>();
+
+        DetectionUploadTally(int total) {
+            this.total = total;
+        }
+
+        void recordFailure(int fromIndex, int toIndexExclusive, @NonNull String reason) {
+            failures.add("rows " + fromIndex + "-" + (toIndexExclusive - 1) + " (" + reason + ")");
+        }
+
+        boolean hasFailures() {
+            return !failures.isEmpty();
+        }
+
+        @NonNull
+        String summary() {
+            String s = uploaded + "/" + total + " detections uploaded";
+            return hasFailures() ? s + "; failed: " + TextUtils.join(", ", failures) : s;
+        }
+    }
+
+    /**
+     * Read the survey's detections into upload-ready rows.
+     *
+     * <p>Prefers {@code detections.jsonl}, which is never deleted after consolidation and can
+     * be read a line at a time - peak heap is one record regardless of survey length. Falls
+     * back to the consolidated {@code detections.json} for surveys recovered or restored
+     * without the stream file, parsed with a streaming reader rather than materialising the
+     * whole array.
+     *
+     * <p>Package-private and static so the parsing and column mapping stay testable without
+     * an HTTP seam.
+     */
+    @NonNull
+    static List<JSONObject> loadDetectionRows(@Nullable File surveyDir,
+                                              String surveyId, int surveyDbId) {
+        List<JSONObject> rows = new ArrayList<>();
+        if (surveyDir == null) return rows;
+
+        Gson gson = new Gson();
+        File jsonl = new File(surveyDir, "detections.jsonl");
+        if (jsonl.exists()) {
+            try (BufferedReader reader = new BufferedReader(new FileReader(jsonl))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    line = line.trim();
+                    if (line.isEmpty()) continue;
+                    try {
+                        DetectionMetadata meta = gson.fromJson(line, DetectionMetadata.class);
+                        JSONObject row = toDetectionRow(meta, surveyId, surveyDbId);
+                        if (row != null) rows.add(row);
+                    } catch (Exception e) {
+                        // A crash mid-write leaves a truncated final line. Skip it rather
+                        // than lose every detection before it.
+                        Log.w(TAG, "Skipping malformed detections.jsonl line", e);
+                    }
+                }
+                return rows;
+            } catch (Exception e) {
+                Log.w(TAG, "Could not read detections.jsonl", e);
+                rows.clear();
+            }
+        }
+
+        File consolidated = new File(surveyDir, "detections.json");
+        if (!consolidated.exists()) return rows;
+        try (JsonReader jr = new JsonReader(new BufferedReader(new FileReader(consolidated)))) {
+            jr.beginArray();
+            while (jr.hasNext()) {
+                DetectionMetadata meta = gson.fromJson(jr, DetectionMetadata.class);
+                JSONObject row = toDetectionRow(meta, surveyId, surveyDbId);
+                if (row != null) rows.add(row);
+            }
+            jr.endArray();
+        } catch (Exception e) {
+            Log.w(TAG, "Could not read detections.json", e);
+        }
+        return rows;
+    }
+
+    /**
+     * Map one detection to its {@code survey_detections} row.
+     *
+     * <p>Every row carries the identical key set, with {@link JSONObject#NULL} standing in for
+     * an absent bbox or image reference. This is not cosmetic: PostgREST rejects a bulk insert
+     * whose objects differ in shape with {@code PGRST102 "All object keys must match"}, so a
+     * single detection lacking an image reference would otherwise fail its whole 500-row chunk.
+     *
+     * @return null when the record cannot produce a {@code detected_at}, which is NOT NULL -
+     *         letting it through would reject the whole chunk it travels in.
+     */
+    @Nullable
+    static JSONObject toDetectionRow(@Nullable DetectionMetadata meta,
+                                     String surveyId, int surveyDbId) {
+        if (meta == null) return null;
+        try {
+            String detectedAt = meta.dateTime;
+            if (detectedAt == null || detectedAt.isEmpty()) {
+                if (meta.timestamp <= 0) return null;
+                SimpleDateFormat isoFormat =
+                        new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+                isoFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
+                detectedAt = isoFormat.format(new Date(meta.timestamp));
+            }
+
+            JSONObject row = new JSONObject();
+            row.put("survey_id", surveyDbId);
+            row.put("client_survey_id",
+                    (meta.surveyId != null && !meta.surveyId.isEmpty()) ? meta.surveyId : surveyId);
+            row.put("frame_number", meta.frameNumber);
+            row.put("detected_at", detectedAt);
+            // JSONObject.put removes the key when the value is null, which would break the
+            // uniform key set - so nulls are written explicitly here and below.
+            row.put("sign_type", meta.signType != null ? meta.signType : JSONObject.NULL);
+            row.put("class_id", meta.classId);
+            row.put("confidence", meta.confidence);
+            row.put("latitude", meta.latitude);
+            row.put("longitude", meta.longitude);
+            // Explicit nulls, never omitted keys - see the PGRST102 note above.
+            if (meta.boundingBox != null && meta.boundingBox.length == 4) {
+                JSONArray bbox = new JSONArray();
+                for (float v : meta.boundingBox) bbox.put(v);
+                row.put("bbox", bbox);
+            } else {
+                row.put("bbox", JSONObject.NULL);
+            }
+            if (meta.imageReference != null && !meta.imageReference.isEmpty()) {
+                row.put("image_reference", meta.imageReference);
+            } else {
+                row.put("image_reference", JSONObject.NULL);
+            }
+            return row;
+        } catch (JSONException e) {
+            Log.w(TAG, "Could not build detection row", e);
+            return null;
+        }
+    }
+
+    /**
+     * Send one chunk, then the next. Serial by index recursion, mirroring
+     * {@link #uploadNextImage}: a failed chunk is recorded and skipped rather than aborting
+     * the remaining rows. Depth is bounded by the chunk count and each step runs on a fresh
+     * OkHttp callback stack.
+     */
+    private void uploadNextDetectionChunk(List<JSONObject> rows, int fromIndex, String surveyId,
+                                          DetectionUploadTally tally, SupabaseCallback callback) {
+        if (fromIndex >= rows.size()) {
+            Log.d(TAG, "Detections done for " + surveyId + ": " + tally.summary());
+            logToSurvey(surveyId, "DETECTIONS " + tally.summary());
+            if (tally.hasFailures()) {
+                callback.onError(tally.summary());
+            } else {
+                callback.onSuccess(new JSONObject());
+            }
+            return;
+        }
+
+        final int end = Math.min(fromIndex + DETECTION_CHUNK_SIZE, rows.size());
+        JSONArray chunk = new JSONArray();
+        for (int i = fromIndex; i < end; i++) {
+            chunk.put(rows.get(i));
+        }
+        final int count = end - fromIndex;
+
+        insertSurveyDetectionRows(chunk, new SupabaseCallback() {
+            @Override
+            public void onSuccess(JSONObject result) {
+                tally.uploaded += count;
+                uploadNextDetectionChunk(rows, end, surveyId, tally, callback);
+            }
+
+            @Override
+            public void onError(String message) {
+                Log.e(TAG, "Detection chunk " + fromIndex + "-" + (end - 1)
+                        + " failed: " + message);
+                tally.recordFailure(fromIndex, end, message);
+                uploadNextDetectionChunk(rows, end, surveyId, tally, callback);
+            }
+        });
+    }
+
+    /**
+     * One bulk upsert into {@code survey_detections}.
+     *
+     * <p>Same request shape as {@link #insertSurveyImageRecord}, but the body is a JSON array -
+     * PostgREST accepts an array for bulk insert at the same endpoint. {@code merge-duplicates}
+     * against the unique index makes a retry after a partial upload idempotent, which needs
+     * both the INSERT and UPDATE policies to be present on the table.
+     */
+    private void insertSurveyDetectionRows(JSONArray rows, SupabaseCallback callback) {
+        try {
+            String url = SUPABASE_URL + DETECTIONS_ENDPOINT;
+            String token = getAccessToken();
+            if (token == null || token.isEmpty()) token = SUPABASE_ANON_KEY;
+
+            RequestBody body = RequestBody.create(
+                    MediaType.parse("application/json; charset=utf-8"), rows.toString());
+            Request request = new Request.Builder()
+                    .url(url)
+                    .post(body)
+                    .addHeader("apikey", SUPABASE_KEY)
+                    .addHeader("Authorization", "Bearer " + token)
+                    .addHeader("Content-Type", "application/json")
+                    .addHeader("Prefer", "return=minimal,resolution=merge-duplicates")
+                    .build();
+
+            client.newCall(request).enqueue(new Callback() {
+                @Override
+                public void onFailure(@NonNull Call call, @NonNull IOException e) {
+                    Log.e(TAG, "Detection insert request failed", e);
+                    callback.onError(e.getMessage() != null ? e.getMessage() : "network error");
+                }
+
+                @Override
+                public void onResponse(@NonNull Call call, @NonNull Response response) {
+                    try {
+                        if (response.isSuccessful()) {
+                            callback.onSuccess(new JSONObject());
+                        } else {
+                            String responseBody =
+                                    response.body() != null ? response.body().string() : "";
+                            callback.onError("HTTP " + response.code() + " " + responseBody);
+                        }
+                    } catch (Exception e) {
+                        callback.onError("Error processing response: " + e.getMessage());
+                    } finally {
+                        if (response.body() != null) {
+                            response.body().close();
+                        }
+                    }
+                }
+            });
+        } catch (Exception e) {
+            Log.e(TAG, "Error preparing detection insert", e);
+            callback.onError("Error preparing detection insert: " + e.getMessage());
+        }
+    }
+
     /**
      * Tell the PaveAgent backend that a PCI image has landed in storage, passing the compass
      * heading so it can be paired with the segmentation result.
@@ -1797,6 +2188,28 @@ public class SupabaseClient {
         }
     }
 
+    /**
+     * True when a storage upload failed only because the object is already there.
+     *
+     * <p>Storage does not report this as HTTP 409: it answers <em>HTTP 400</em> with the 409 in
+     * the body, as {@code {"statusCode":"409","error":"Duplicate","code":"KeyAlreadyExists"}}.
+     * Checking {@code response.code()} therefore never matches -- verified against the live
+     * bucket, not assumed.
+     */
+    private static boolean isDuplicateObject(@Nullable String responseBody) {
+        if (responseBody == null || responseBody.isEmpty()) {
+            return false;
+        }
+        try {
+            JSONObject error = new JSONObject(responseBody);
+            return "409".equals(error.optString("statusCode"))
+                    || "KeyAlreadyExists".equals(error.optString("code"))
+                    || "Duplicate".equals(error.optString("error"));
+        } catch (JSONException e) {
+            return false;
+        }
+    }
+
     public void uploadImageToStorage(String surveyId, File imageFile, SupabaseCallback callback) {
         try {
             String filename = imageFile.getName();
@@ -1810,13 +2223,19 @@ public class SupabaseClient {
                 token = SUPABASE_ANON_KEY;
             }
 
+            // Deliberately NOT x-upsert. Upsert makes this an UPDATE on storage.objects, and the
+            // anon role only holds INSERT on survey-images -- so re-sending a file that is
+            // already stored came back 403 "new row violates row-level security policy" and was
+            // reported as a lost image. Plain POST returns 409 Duplicate instead, which
+            // onResponse below treats as "already there", making retries idempotent. Keeping
+            // anon at INSERT-only also means a leaked publishable key cannot overwrite existing
+            // survey images.
             Request request = new Request.Builder()
                 .url(url)
                 .post(body)
                 .addHeader("apikey", SUPABASE_KEY)
                 .addHeader("Authorization", "Bearer " + token)
                 .addHeader("Content-Type", "image/jpeg")
-                .addHeader("x-upsert", "true") 
                 .build();
 
             client.newCall(request).enqueue(new Callback() {
@@ -1829,8 +2248,20 @@ public class SupabaseClient {
                 public void onResponse(@NonNull Call call, @NonNull Response response) {
                     try {
                         String responseBody = response.body() != null ? response.body().string() : "";
-                        
-                        if (response.isSuccessful()) {
+
+                        // A duplicate means a previous attempt already stored this exact object.
+                        // Image filenames carry their capture timestamp and coordinates, so the
+                        // same name is always the same bytes -- the file is present and this is a
+                        // success, not a failure. Without this, any retry of a survey whose
+                        // images already landed would fail forever and the survey could never be
+                        // marked uploaded.
+                        boolean alreadyStored =
+                                !response.isSuccessful() && isDuplicateObject(responseBody);
+                        if (alreadyStored) {
+                            Log.d(TAG, "Image already in storage, reusing: " + path);
+                        }
+
+                        if (response.isSuccessful() || alreadyStored) {
                             // survey-images is a private bucket, so a signed URL is the only
                             // usable link. There is deliberately no public-URL fallback: that
                             // path produced a /object/public/... link that can never resolve and
@@ -1853,7 +2284,8 @@ public class SupabaseClient {
                                     }
                                 });
                             } else {
-                                mainHandler.post(() -> callback.onError(responseBody));
+                                final String detail = "HTTP " + response.code() + " " + responseBody;
+                                mainHandler.post(() -> callback.onError(detail));
                             }
                     } catch (Exception e) {
                         mainHandler.post(() -> callback.onError(e.getMessage()));

@@ -15,6 +15,10 @@ import com.example.vianovaandroid.data.Survey;
 import com.example.vianovaandroid.data.SurveyData;
 import com.example.vianovaandroid.data.SurveyDatabase;
 import com.example.vianovaandroid.detection.DetectionMetadata;
+import com.example.vianovaandroid.detection.SignInstance;
+import com.example.vianovaandroid.detection.SignInventory;
+import com.example.vianovaandroid.detection.SignSighting;
+import com.example.vianovaandroid.settings.SettingsKeys;
 import com.example.vianovaandroid.worker.VideoOverlayWorker;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -72,9 +76,13 @@ public final class SurveyPersistence {
         attachSurveyNumber(surveyDir, metadata);
         writeJsonFile(new File(surveyDir, "metadata.json"), metadata, 4);
 
+        // Built before summary.json so the unique-sign count can go into it.
+        int uniqueSigns = buildSignInventory(context, surveyDir);
+
         JSONObject summary = buildSummaryFromResult(result, isoFormat, startTimeMs, endTime, mode);
         summary.put("imagesCaptured", metadata.optInt("imagesCaptured", 0));
         summary.put("pciMode", metadata.optBoolean("pciMode", false));
+        summary.put("uniqueSignCount", uniqueSigns);
         writeJsonFile(new File(surveyDir, "summary.json"), summary, 2);
 
         consolidateDetectionsJsonl(surveyDir, null);
@@ -194,6 +202,7 @@ public final class SurveyPersistence {
                 Log.w(TAG, "Survey already in Room: " + session.surveyId);
             }
 
+            buildSignInventory(context, surveyDir);
             consolidateDetectionsJsonl(surveyDir, null);
             generateKmlFromGpsJsonl(surveyDir, session.surveyId, session.surveyName);
             markSessionStatus(surveyDir, SurveySessionWriter.STATUS_COMPLETED, SaveMode.RECOVERED);
@@ -445,6 +454,76 @@ public final class SurveyPersistence {
         for (Float iri : segment.iriValues) iriArr.put(iri);
         intervalObj.put("iriValues", iriArr);
         return intervalObj;
+    }
+
+    /**
+     * Build the survey's unique-sign inventory ({@code signs.json}) from the
+     * streamed sightings in {@code sign_sightings.jsonl}.
+     *
+     * <p>Derived, never streamed: the jsonl is the durable record and this is a
+     * pure function of it, so the completed path and {@link #finalizeFromDisk}
+     * produce the same file from the same input. Same-class sightings within
+     * {@code mergeRadiusM} collapse into one sign, so a road driven twice yields
+     * one row per sign with {@code sightingCount == 2}.
+     *
+     * <p>No-op when the jsonl is absent (detection off, PCI mode, or a survey
+     * that predates the inventory).
+     *
+     * @return number of unique signs written, or 0 if there was nothing to build
+     */
+    public static int buildSignInventory(@NonNull File surveyDir, double mergeRadiusM) {
+        File jsonl = SignSightingWriter.outputFile(surveyDir);
+        if (!jsonl.exists()) return 0;
+
+        List<SignSighting> sightings = new ArrayList<>();
+        Gson gson = new Gson();
+        try (BufferedReader reader = new BufferedReader(new FileReader(jsonl))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty()) continue;
+                try {
+                    SignSighting s = gson.fromJson(line, SignSighting.class);
+                    if (s != null) sightings.add(s);
+                } catch (Exception malformed) {
+                    // A torn final line is expected after a crash - keep the rest.
+                    Log.w(TAG, "Skipping malformed sighting line", malformed);
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Failed reading " + SignSightingWriter.FILE_NAME, e);
+            return 0;
+        }
+        if (sightings.isEmpty()) return 0;
+
+        List<SignInstance> inventory = SignInventory.merge(sightings, mergeRadiusM);
+        try {
+            File signsFile = new File(surveyDir, "signs.json");
+            Gson pretty = new GsonBuilder().setPrettyPrinting().create();
+            try (FileOutputStream fos = new FileOutputStream(signsFile);
+                 OutputStreamWriter writer = new OutputStreamWriter(fos, StandardCharsets.UTF_8)) {
+                pretty.toJson(inventory, writer);
+                writer.flush();
+            }
+            Log.i(TAG, "Sign inventory: " + inventory.size() + " unique signs from "
+                    + sightings.size() + " sightings");
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to write signs.json", e);
+            return 0;
+        }
+        return inventory.size();
+    }
+
+    /**
+     * Build the inventory using the user's configured merge radius, so the file
+     * agrees with the unique count the HUD showed during the drive.
+     */
+    public static int buildSignInventory(@NonNull Context context, @NonNull File surveyDir) {
+        float radius = context
+                .getSharedPreferences(SettingsKeys.PREFS_SURVEY_SETTINGS, Context.MODE_PRIVATE)
+                .getFloat(SettingsKeys.KEY_SIGN_MERGE_RADIUS_M,
+                        SettingsKeys.DEFAULT_SIGN_MERGE_RADIUS_M);
+        return buildSignInventory(surveyDir, radius);
     }
 
     public static void consolidateDetectionsJsonl(@NonNull File surveyDir,

@@ -71,4 +71,16 @@ public final class SettingsKeys {
     public static final String KEY_SHOW_CONFIDENCE     = "show_detection_confidence";
     public static final String KEY_MIN_CONFIDENCE      = "min_detection_confidence";
     public static final float  DEFAULT_MIN_CONFIDENCE  = 0.5f;
+
+    // Sign Inventory Preference Keys
+    // The inventory collapses the live detection stream into one row per unique
+    // physical sign. Gated by KEY_ENABLE_DETECTION - no detector, no inventory.
+    public static final String KEY_SIGN_INVENTORY_ENABLED = "sign_inventory_enabled";
+    public static final boolean DEFAULT_SIGN_INVENTORY_ENABLED = true;
+    /** Frames a sign must appear in before it is believed. The false-positive filter. */
+    public static final String KEY_SIGN_MIN_FRAMES     = "sign_min_frames";
+    public static final int    DEFAULT_SIGN_MIN_FRAMES = 3;
+    /** Same-class sightings within this radius are treated as one physical sign. */
+    public static final String KEY_SIGN_MERGE_RADIUS_M = "sign_merge_radius_m";
+    public static final float  DEFAULT_SIGN_MERGE_RADIUS_M = 25.0f;
 }

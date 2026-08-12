@@ -23,6 +23,12 @@ Paveagent is a native Android application designed for road condition surveying.
   - Adaptive interval widens automatically when the vehicle outruns the shutter, so coverage stays uniform
   - Camera mount height and measured pitch/roll recorded with the survey
   - Video recording and sign detection are disabled while active; eIRI recording is unaffected
+- **Road Sign Inventory**: Collapses the live detection stream into one record per unique physical sign:
+  - Fed from every analyzed frame, so it no longer depends on photo capture being enabled
+  - A sign must appear in several consecutive frames to be counted, filtering one-frame false positives
+  - Same-type signs within a merge radius count once, so driving a road twice does not double-count
+  - Written to `signs.json` per survey, with a live unique-sign count in the survey HUD
+  - Exportable as CSV from Survey History
 - **Survey Management**: View, retry upload, and delete survey records.
 - **Media Export**: Export survey images and videos as ZIP files for sharing or download.
 - **Storage Management**: Smart pre-flight and ongoing storage checks with low-storage alerts prevent data loss.
@@ -128,6 +134,51 @@ The app requires the following permissions:
 ---
 
 ## Changelog
+
+### 2026-08-12 (v1.5.0) - Road Sign Inventory
+
+#### Overview
+Turned road sign detection into an actual **inventory of unique physical signs**. The detector was
+already identifying sign type correctly; the problem was what happened to its output.
+
+#### The bug this fixes
+Detections were only written when a distance-interval still was captured — the live analyzer ran at
+5-30 fps and everything it saw between capture points was discarded. Two consequences:
+
+- A sign that fell between two capture points was never recorded.
+- With image capture disabled, detection ran and drew boxes on screen but logged **nothing**.
+
+`detections.jsonl` was therefore a per-image log, not a record of which signs are on a road.
+
+#### New Features
+- **Sign inventory** (Settings → Road Sign Detection → Sign Inventory, default on):
+  - `SignTracker` consumes every analyzed frame in the foreground service, so tracking continues
+    with the screen off and works regardless of image capture.
+  - Consecutive detections of the same class become one *sighting*; sightings of the same class
+    within the merge radius (default 25 m) become one *sign*, so an outbound and return pass
+    produce one row with `sightingCount: 2`.
+  - Sightings seen in fewer than the configured number of frames (default 3) are discarded. Real
+    signs persist across many frames; one-frame false positives do not.
+  - Live unique-sign count in the survey HUD.
+- **New settings**: Build Sign Inventory, Frames to Confirm (1-10), Merge Radius (5-100 m).
+- **New artifacts**: `sign_sightings.jsonl` (streamed, crash-durable) and `signs.json` (derived at
+  finalize, and rebuilt identically during crash recovery). `summary.json` gains `uniqueSignCount`.
+- **New export**: sign inventory CSV, one row per unique sign, from Survey History.
+
+#### Detection Accuracy Fixes
+- **Letterbox instead of stretch.** Frames were being squashed to the model's square input, which
+  compresses a 16:9 frame ~1.78x horizontally — circular signs reached the model as ellipses it was
+  never trained on. Now scaled with aspect ratio preserved and padded to the Ultralytics fill
+  colour, with box coordinates mapped back out of the padding.
+- **Model input size read from the model.** Previously hardcoded to 320. A model exported at
+  `imgsz=416` or `640` is now an asset swap with no code change — relevant because a 40 px sign in
+  a 1080p frame arrives only ~13 px wide at 320.
+
+#### Notes
+- PCI mode still produces no inventory: detection is force-disabled there so the JPEG reaches the
+  backend unmodified. Unchanged by design.
+- Sign position is the vehicle's GPS at peak confidence, not the sign's roadside position.
+- `signs.json` is not uploaded yet — it needs a `survey_signs` table on the backend first.
 
 ### 2026-08-09 (v1.4.0) - PCI Capture Mode
 

@@ -12,7 +12,9 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import com.example.vianovaandroid.R;
+import com.example.vianovaandroid.settings.CaptureModeInterlock;
 import com.example.vianovaandroid.settings.SettingsKeys;
+import com.example.vianovaandroid.survey.SurveyManager;
 import com.google.android.material.radiobutton.MaterialRadioButton;
 import com.google.android.material.slider.Slider;
 import com.google.android.material.switchmaterial.SwitchMaterial;
@@ -199,12 +201,20 @@ public class CaptureSettingsFragment extends BaseSettingsFragment {
         updatePciMountHeightLabel(savedMountHeight);
         applyPciSubControlsEnabled(pciEnabled);
 
+        // Locked mid-survey: the running survey captured its mode at start, so flipping
+        // this now would change nothing while looking like it had.
+        if (SurveyManager.getInstance(requireContext()).isRecording()) {
+            switchPciMode.setEnabled(false);
+            switchPciMode.setAlpha(0.4f);
+        }
+
         switchPciMode.setOnCheckedChangeListener((b, isChecked) -> {
-            surveyPrefs.edit().putBoolean(SettingsKeys.KEY_PCI_MODE, isChecked).apply();
+            // Writes both keys in one commit - see CaptureModeInterlock.
+            CaptureModeInterlock.setPciMode(surveyPrefs, isChecked);
             applyPciSubControlsEnabled(isChecked);
             if (isChecked && isAdded()) {
                 Toast.makeText(requireContext(),
-                        "PCI mode on - video and sign detection are disabled during surveys",
+                        "PCI mode on - video and sign detection turned off",
                         Toast.LENGTH_LONG).show();
             }
         });

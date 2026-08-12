@@ -160,6 +160,11 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     private float minDetectionConfidence = 0.5f;
     /** Latest detections from ImageAnalysis - drawn onto captured JPEGs. */
     private volatile List<Detection> latestDetections = Collections.emptyList();
+    /**
+     * Unique physical signs confirmed so far. Cached rather than read on every
+     * frame so the HUD is only redrawn when the number actually changes.
+     */
+    private int lastUniqueSignCount = 0;
 
     // ==================== Foreground service binding ====================
     @Nullable private SurveyForegroundService boundService;
@@ -209,6 +214,17 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
             // every CSV row maps 1-to-1 with a saved JPEG. Logging here would produce
             // duplicate null-imageReference rows at 5–30 fps for every sign the live
             // analyzer sees, inflating the detection count in the exported CSV/Excel.
+
+            // The sign inventory is fed by the service itself (SurveyManager
+            // .trackDetections), not from here - it must keep running when this
+            // fragment is backgrounded. We only read the resulting count for the HUD.
+            if (surveyManager != null) {
+                int unique = surveyManager.getUniqueSignCount();
+                if (unique != lastUniqueSignCount) {
+                    lastUniqueSignCount = unique;
+                    updateImageStats();
+                }
+            }
 
             // Update the on-screen overlay on the UI thread.
             postOnUi(() -> {
@@ -965,8 +981,14 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
     private void updateImageStats() {
         if (getActivity() == null) return;
         getActivity().runOnUiThread(() -> {
-            textIriStats.setText(String.format(Locale.US,
-                    "MAX IRI: %.1f \u2022 IMAGES: %d", maxIRI, imagesCaptured));
+            String stats = String.format(Locale.US,
+                    "MAX IRI: %.1f \u2022 IMAGES: %d", maxIRI, imagesCaptured);
+            if (detectionEnabled) {
+                // Unique physical signs, not raw detections - this is the number that
+                // ends up in signs.json.
+                stats += String.format(Locale.US, " \u2022 SIGNS: %d", lastUniqueSignCount);
+            }
+            textIriStats.setText(stats);
             if (pciMode && !surveyManager.isPaused()) {
                 // Keep the effective spacing visible - a driver cannot read a 3 s toast.
                 textRecordingMode.setText(recordingModeLabel());

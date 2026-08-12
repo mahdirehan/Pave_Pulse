@@ -59,6 +59,17 @@
     <string name="detection_min_confidence_help">Detections below this threshold are hidden. Higher = fewer false positives.</string>
     <string name="detection_export_label">Export Detections</string>
 
+    <!-- Sign Inventory -->
+    <string name="sign_inventory_section_title">Sign Inventory</string>
+    <string name="sign_inventory_enable_label">Build Sign Inventory</string>
+    <string name="sign_inventory_enable_description">Record one entry per unique physical sign, instead of one per frame. Works even when photo capture is off.</string>
+    <string name="sign_inventory_min_frames_label">Frames to Confirm</string>
+    <string name="sign_inventory_min_frames_help">A sign must appear in this many frames before it is added. Higher = fewer false positives, but distant signs may be missed.</string>
+    <string name="sign_inventory_merge_radius_label">Merge Radius</string>
+    <string name="sign_inventory_merge_radius_help">Signs of the same type within this distance count as one physical sign, so driving a road twice does not double-count it.</string>
+    <string name="sign_inventory_export_label">Export Sign Inventory</string>
+    <string name="survey_signs_label">Signs</string>
+
     <!-- IRI Distance Interval -->
     <string name="iri_distance_interval_section_title">IRI Sampling</string>
     <string name="iri_distance_interval_label">IRI Distance Interval (meters)</string>
