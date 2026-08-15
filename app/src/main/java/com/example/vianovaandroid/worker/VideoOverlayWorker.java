@@ -1,5 +1,7 @@
 package com.example.vianovaandroid.worker;
 
+import com.example.vianovaandroid.settings.SettingsKeys;
+
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -15,7 +17,6 @@ import androidx.work.Worker;
 import androidx.work.WorkerParameters;
 
 import com.example.vianovaandroid.R;
-import com.example.vianovaandroid.SettingsActivity;
 import com.example.vianovaandroid.detection.DetectionMetadata;
 import com.example.vianovaandroid.telemetry.AppErrorLogger;
 import com.example.vianovaandroid.video.DetectionTimeline;
@@ -135,7 +136,7 @@ public class VideoOverlayWorker extends Worker {
 
         // Honour the user's "show confidence on labels" preference. Default false.
         boolean showConfidence = ctx.getSharedPreferences("survey_settings", Context.MODE_PRIVATE)
-                .getBoolean(SettingsActivity.KEY_SHOW_CONFIDENCE, false);
+                .getBoolean(SettingsKeys.KEY_SHOW_CONFIDENCE, false);
 
         // Output sits next to the raw mp4; we replace the raw on success.
         String baseName = stripExtension(rawVideo.getName());

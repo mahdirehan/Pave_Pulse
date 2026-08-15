@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Log;
 
+import com.example.vianovaandroid.settings.SettingsKeys;
 import com.example.vianovaandroid.survey.SurveyManager;
 import com.example.vianovaandroid.survey.SurveyRecoveryManager;
 import com.example.vianovaandroid.telemetry.AppErrorLogger;
@@ -47,38 +48,38 @@ public class ViaNovaApp extends Application {
 
     private void migrateIriCalibrationDefaultsIfNeeded() {
         SharedPreferences prefs = getSharedPreferences(
-                SettingsActivity.PREFS_SURVEY_SETTINGS, MODE_PRIVATE);
-        if (prefs.getInt(SettingsActivity.KEY_IRI_DEFAULTS_VERSION, 1)
-                >= SettingsActivity.IRI_DEFAULTS_VERSION) {
+                SettingsKeys.PREFS_SURVEY_SETTINGS, MODE_PRIVATE);
+        if (prefs.getInt(SettingsKeys.KEY_IRI_DEFAULTS_VERSION, 1)
+                >= SettingsKeys.IRI_DEFAULTS_VERSION) {
             return;
         }
         SharedPreferences.Editor editor = prefs.edit();
-        SettingsActivity.applyIriDefaultPrefs(editor);
-        editor.putInt(SettingsActivity.KEY_IRI_DEFAULTS_VERSION, SettingsActivity.IRI_DEFAULTS_VERSION);
+        SettingsKeys.applyIriDefaultPrefs(editor);
+        editor.putInt(SettingsKeys.KEY_IRI_DEFAULTS_VERSION, SettingsKeys.IRI_DEFAULTS_VERSION);
         editor.apply();
         Log.i(TAG, "Applied IRI calibration default migration (version "
-                + SettingsActivity.IRI_DEFAULTS_VERSION + ")");
+                + SettingsKeys.IRI_DEFAULTS_VERSION + ")");
     }
 
     private void migrateSurveyIntervalUnifiedIfNeeded() {
         SharedPreferences prefs = getSharedPreferences(
-                SettingsActivity.PREFS_SURVEY_SETTINGS, MODE_PRIVATE);
-        if (prefs.getInt(SettingsActivity.KEY_SURVEY_INTERVAL_UNIFIED_VERSION, 0)
-                >= SettingsActivity.SURVEY_INTERVAL_UNIFIED_VERSION) {
+                SettingsKeys.PREFS_SURVEY_SETTINGS, MODE_PRIVATE);
+        if (prefs.getInt(SettingsKeys.KEY_SURVEY_INTERVAL_UNIFIED_VERSION, 0)
+                >= SettingsKeys.SURVEY_INTERVAL_UNIFIED_VERSION) {
             return;
         }
         float interval = prefs.getFloat(
-                SettingsActivity.KEY_IRI_INTERVAL_METERS,
-                SettingsActivity.DEFAULT_IRI_INTERVAL_METERS);
-        interval = Math.min(interval, SettingsActivity.MAX_SURVEY_INTERVAL_METERS);
+                SettingsKeys.KEY_IRI_INTERVAL_METERS,
+                SettingsKeys.DEFAULT_IRI_INTERVAL_METERS);
+        interval = Math.min(interval, SettingsKeys.MAX_SURVEY_INTERVAL_METERS);
         interval = Math.max(5f, Math.round(interval / 5f) * 5f);
 
         SharedPreferences.Editor editor = prefs.edit();
-        editor.putFloat(SettingsActivity.KEY_IRI_INTERVAL_METERS, interval);
-        editor.putFloat(SettingsActivity.KEY_CAPTURE_INTERVAL, interval);
+        editor.putFloat(SettingsKeys.KEY_IRI_INTERVAL_METERS, interval);
+        editor.putFloat(SettingsKeys.KEY_CAPTURE_INTERVAL, interval);
         editor.putInt(
-                SettingsActivity.KEY_SURVEY_INTERVAL_UNIFIED_VERSION,
-                SettingsActivity.SURVEY_INTERVAL_UNIFIED_VERSION);
+                SettingsKeys.KEY_SURVEY_INTERVAL_UNIFIED_VERSION,
+                SettingsKeys.SURVEY_INTERVAL_UNIFIED_VERSION);
         editor.apply();
         Log.i(TAG, "Applied survey interval unified migration: " + interval + " m");
     }

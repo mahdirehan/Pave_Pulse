@@ -59,10 +59,21 @@
     <string name="detection_min_confidence_help">Detections below this threshold are hidden. Higher = fewer false positives.</string>
     <string name="detection_export_label">Export Detections</string>
 
-    <!-- Survey distance interval (eIRI, images, interval segments) -->
-    <string name="iri_distance_interval_section_title">Survey Distance Interval</string>
-    <string name="iri_distance_interval_label">Survey Distance Interval (meters)</string>
-    <string name="iri_distance_interval_help">Controls eIRI calculation, image capture, and GPS interval export spacing. Takes effect on the next survey start.</string>
+    <!-- Sign Inventory -->
+    <string name="sign_inventory_section_title">Sign Inventory</string>
+    <string name="sign_inventory_enable_label">Build Sign Inventory</string>
+    <string name="sign_inventory_enable_description">Record one entry per unique physical sign, instead of one per frame. Works even when photo capture is off.</string>
+    <string name="sign_inventory_min_frames_label">Frames to Confirm</string>
+    <string name="sign_inventory_min_frames_help">A sign must appear in this many frames before it is added. Higher = fewer false positives, but distant signs may be missed.</string>
+    <string name="sign_inventory_merge_radius_label">Merge Radius</string>
+    <string name="sign_inventory_merge_radius_help">Signs of the same type within this distance count as one physical sign, so driving a road twice does not double-count it.</string>
+    <string name="sign_inventory_export_label">Export Sign Inventory</string>
+    <string name="survey_signs_label">Signs</string>
+
+    <!-- IRI Distance Interval -->
+    <string name="iri_distance_interval_section_title">IRI Sampling</string>
+    <string name="iri_distance_interval_label">IRI Distance Interval (meters)</string>
+    <string name="iri_distance_interval_help">Controls how often eIRI is calculated along the road. Takes effect on the next survey start. Independent of image capture interval.</string>
 
     <!-- IRI Calibration (LCMS Alignment) -->
     <string name="iri_calibration_section_title">IRI Calibration</string>
@@ -95,6 +106,15 @@
     <string name="storage_tip_disable_video">Or disable video for very long surveys</string>
     <string name="storage_tip_detection">Detection adds ~50% to image size</string>
     <string name="open_settings">Open Settings</string>
+
+    <!-- Bottom navigation tabs -->
+    <string name="tab_survey">Survey</string>
+    <string name="tab_history">History</string>
+    <string name="tab_settings">Settings</string>
+    <string name="nav_back">Back</string>
+
+    <!-- An empty screen is an invitation to act, not a dead end. -->
+    <string name="history_empty">No surveys yet. Your recorded drives will appear here.</string>
 
     <!-- Error & Crash Logs -->
     <string name="error_log_section_title">Error &amp; Crash Logs</string>

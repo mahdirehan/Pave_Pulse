@@ -1,6 +1,7 @@
 package com.example.vianovaandroid.survey;
 
 import android.content.Context;
+import android.os.Build;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -14,6 +15,10 @@ import com.example.vianovaandroid.data.Survey;
 import com.example.vianovaandroid.data.SurveyData;
 import com.example.vianovaandroid.data.SurveyDatabase;
 import com.example.vianovaandroid.detection.DetectionMetadata;
+import com.example.vianovaandroid.detection.SignInstance;
+import com.example.vianovaandroid.detection.SignInventory;
+import com.example.vianovaandroid.detection.SignSighting;
+import com.example.vianovaandroid.settings.SettingsKeys;
 import com.example.vianovaandroid.telemetry.AppErrorLogger;
 import com.example.vianovaandroid.worker.VideoOverlayWorker;
 import com.google.gson.Gson;
@@ -68,9 +73,17 @@ public final class SurveyPersistence {
         insertRoomRow(context, result, startTimeMs, endTime);
 
         JSONObject metadata = buildMetadataFromResult(context, result, isoFormat, startTimeMs, endTime, mode);
+        attachImageAndPciMetadata(surveyDir, metadata);
+        attachSurveyNumber(surveyDir, metadata);
         writeJsonFile(new File(surveyDir, "metadata.json"), metadata, 4);
 
+        // Built before summary.json so the unique-sign count can go into it.
+        int uniqueSigns = buildSignInventory(context, surveyDir);
+
         JSONObject summary = buildSummaryFromResult(context, result, isoFormat, startTimeMs, endTime, mode);
+        summary.put("imagesCaptured", metadata.optInt("imagesCaptured", 0));
+        summary.put("pciMode", metadata.optBoolean("pciMode", false));
+        summary.put("uniqueSignCount", uniqueSigns);
         writeJsonFile(new File(surveyDir, "summary.json"), summary, 2);
 
         consolidateDetectionsJsonl(surveyDir, null);
@@ -155,6 +168,8 @@ public final class SurveyPersistence {
             }
 
             attachVideoMetadataIfPresent(surveyDir, metadata);
+            attachImageAndPciMetadata(surveyDir, metadata);
+            attachSurveyNumber(surveyDir, metadata);
             writeJsonFile(new File(surveyDir, "metadata.json"), metadata, 2);
 
             JSONObject summary = new JSONObject();
@@ -171,6 +186,8 @@ public final class SurveyPersistence {
             summary.put("dataPoints", session.dataPoints);
             summary.put("intervalCount", intervalCount);
             summary.put("hasVideo", metadata.optBoolean("hasVideo", false));
+            summary.put("imagesCaptured", metadata.optInt("imagesCaptured", 0));
+            summary.put("pciMode", metadata.optBoolean("pciMode", false));
             summary.put("recoveryStatus", RECOVERY_STATUS_RECOVERED);
             summary.put("recoveredAt", isoFormat.format(new Date(endTimeMs)));
             summary.put("uploadStatus", SurveyData.UPLOAD_STATUS_PENDING);
@@ -191,6 +208,7 @@ public final class SurveyPersistence {
                 Log.w(TAG, "Survey already in Room: " + session.surveyId);
             }
 
+            buildSignInventory(context, surveyDir);
             consolidateDetectionsJsonl(surveyDir, null);
             generateKmlFromGpsJsonl(context, surveyDir, session.surveyId, session.surveyName);
             markSessionStatus(surveyDir, SurveySessionWriter.STATUS_COMPLETED, SaveMode.RECOVERED);
@@ -338,6 +356,80 @@ public final class SurveyPersistence {
         return summary;
     }
 
+    // ==================== Image + PCI metadata ====================
+
+    /** Ground-truth image count: what is actually on disk, which is what the export ships. */
+    static int countImages(@NonNull File surveyDir) {
+        File imagesDir = new File(surveyDir, "images");
+        File[] files = imagesDir.listFiles((dir, name) -> {
+            String lower = name.toLowerCase(Locale.US);
+            return lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png");
+        });
+        return files != null ? files.length : 0;
+    }
+
+    /**
+     * Add the image count and, for PCI surveys, the PCI block to a metadata.json object.
+     *
+     * <p>Read back off {@code session.json} rather than threaded through
+     * {@link SurveyManager.SurveyResult}: that class has no image fields and a 16-argument
+     * constructor, and {@code stopSurvey()} checkpoints the session before the result is
+     * built, so the file is guaranteed current by the time this runs.
+     */
+    /**
+     * Copies the survey's sequential number from session.json into metadata.json, so the number
+     * survives into the upload payload and the folder can identify itself without the prefs that
+     * minted it.
+     */
+    private static void attachSurveyNumber(@NonNull File surveyDir,
+                                           @NonNull JSONObject metadata) throws Exception {
+        int number = SurveyNumberStore.readNumber(surveyDir);
+        if (number > 0) {
+            metadata.put(SurveyNumberStore.METADATA_KEY, number);
+        }
+    }
+
+    private static void attachImageAndPciMetadata(@NonNull File surveyDir,
+                                                  @NonNull JSONObject metadata) throws Exception {
+        metadata.put("imagesCaptured", countImages(surveyDir));
+
+        SurveySessionWriter.SessionSnapshot session = SurveySessionWriter.readSession(surveyDir);
+        if (session == null || !session.pciMode) return;
+
+        metadata.put("pciMode", true);
+        metadata.put("pciCaptureIntervalMeters", session.pciCaptureIntervalMeters);
+        metadata.put("pciSkippedTriggers", session.pciSkippedTriggers);
+
+        int pciCount = session.pciRecordsWritten;
+        File pciFile = new File(surveyDir, PciStreamWriter.FILE_NAME);
+        if (pciCount <= 0) {
+            pciCount = SurveyJsonlMerger.countJsonlLines(pciFile);
+        }
+        metadata.put("pciRecordCount", pciCount);
+        if (pciFile.exists()) {
+            metadata.put("pciFile", PciStreamWriter.FILE_NAME);
+        }
+
+        JSONObject mount = new JSONObject();
+        mount.put("heightM", session.mountHeightM);
+        mount.put("pitchDegValid", session.mountPitchValid);
+        if (session.mountPitchValid) {
+            mount.put("pitchDeg", session.mountPitchDeg);
+            mount.put("rollDeg", session.mountRollDeg);
+        }
+        metadata.put("mount", mount);
+
+        JSONObject camera = new JSONObject();
+        camera.put("deviceModel", Build.MANUFACTURER + " " + Build.MODEL);
+        if (session.imageResolution != null) {
+            camera.put("imageResolution", session.imageResolution);
+        }
+        camera.put("jpegQuality", session.jpegQuality);
+        camera.put("captureMode", "MAXIMIZE_QUALITY");
+        camera.put("targetRotation", "ROTATION_90");
+        metadata.put("camera", camera);
+    }
+
     @NonNull
     private static JSONObject intervalSegmentToJson(@NonNull SurveyManager.IntervalSegment segment,
                                                     @NonNull SimpleDateFormat isoFormat) throws Exception {
@@ -379,6 +471,76 @@ public final class SurveyPersistence {
         for (Float iri : segment.iriValues) iriArr.put(iri);
         intervalObj.put("iriValues", iriArr);
         return intervalObj;
+    }
+
+    /**
+     * Build the survey's unique-sign inventory ({@code signs.json}) from the
+     * streamed sightings in {@code sign_sightings.jsonl}.
+     *
+     * <p>Derived, never streamed: the jsonl is the durable record and this is a
+     * pure function of it, so the completed path and {@link #finalizeFromDisk}
+     * produce the same file from the same input. Same-class sightings within
+     * {@code mergeRadiusM} collapse into one sign, so a road driven twice yields
+     * one row per sign with {@code sightingCount == 2}.
+     *
+     * <p>No-op when the jsonl is absent (detection off, PCI mode, or a survey
+     * that predates the inventory).
+     *
+     * @return number of unique signs written, or 0 if there was nothing to build
+     */
+    public static int buildSignInventory(@NonNull File surveyDir, double mergeRadiusM) {
+        File jsonl = SignSightingWriter.outputFile(surveyDir);
+        if (!jsonl.exists()) return 0;
+
+        List<SignSighting> sightings = new ArrayList<>();
+        Gson gson = new Gson();
+        try (BufferedReader reader = new BufferedReader(new FileReader(jsonl))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty()) continue;
+                try {
+                    SignSighting s = gson.fromJson(line, SignSighting.class);
+                    if (s != null) sightings.add(s);
+                } catch (Exception malformed) {
+                    // A torn final line is expected after a crash - keep the rest.
+                    Log.w(TAG, "Skipping malformed sighting line", malformed);
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Failed reading " + SignSightingWriter.FILE_NAME, e);
+            return 0;
+        }
+        if (sightings.isEmpty()) return 0;
+
+        List<SignInstance> inventory = SignInventory.merge(sightings, mergeRadiusM);
+        try {
+            File signsFile = new File(surveyDir, "signs.json");
+            Gson pretty = new GsonBuilder().setPrettyPrinting().create();
+            try (FileOutputStream fos = new FileOutputStream(signsFile);
+                 OutputStreamWriter writer = new OutputStreamWriter(fos, StandardCharsets.UTF_8)) {
+                pretty.toJson(inventory, writer);
+                writer.flush();
+            }
+            Log.i(TAG, "Sign inventory: " + inventory.size() + " unique signs from "
+                    + sightings.size() + " sightings");
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to write signs.json", e);
+            return 0;
+        }
+        return inventory.size();
+    }
+
+    /**
+     * Build the inventory using the user's configured merge radius, so the file
+     * agrees with the unique count the HUD showed during the drive.
+     */
+    public static int buildSignInventory(@NonNull Context context, @NonNull File surveyDir) {
+        float radius = context
+                .getSharedPreferences(SettingsKeys.PREFS_SURVEY_SETTINGS, Context.MODE_PRIVATE)
+                .getFloat(SettingsKeys.KEY_SIGN_MERGE_RADIUS_M,
+                        SettingsKeys.DEFAULT_SIGN_MERGE_RADIUS_M);
+        return buildSignInventory(surveyDir, radius);
     }
 
     public static void consolidateDetectionsJsonl(@NonNull File surveyDir,

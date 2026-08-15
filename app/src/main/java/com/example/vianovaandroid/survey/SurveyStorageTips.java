@@ -1,5 +1,7 @@
 package com.example.vianovaandroid.survey;
 
+import com.example.vianovaandroid.settings.SettingsKeys;
+
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -9,7 +11,6 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 
 import com.example.vianovaandroid.R;
-import com.example.vianovaandroid.SettingsActivity;
 
 import java.io.File;
 
@@ -33,19 +34,19 @@ public final class SurveyStorageTips {
         public final long videoBytes;
         public final long metadataBytes;
         public final long totalBytes;
-        public final float surveyIntervalMeters;
+        public final float captureIntervalMeters;
         public final float estimatedDistanceKm;
         public final boolean videoEnabled;
         public final boolean detectionEnabled;
 
         StorageEstimate(long imageBytes, long videoBytes, long metadataBytes,
-                        float surveyIntervalMeters, float estimatedDistanceKm,
+                        float captureIntervalMeters, float estimatedDistanceKm,
                         boolean videoEnabled, boolean detectionEnabled) {
             this.imageBytes = imageBytes;
             this.videoBytes = videoBytes;
             this.metadataBytes = metadataBytes;
             this.totalBytes = imageBytes + videoBytes + metadataBytes;
-            this.surveyIntervalMeters = surveyIntervalMeters;
+            this.captureIntervalMeters = captureIntervalMeters;
             this.estimatedDistanceKm = estimatedDistanceKm;
             this.videoEnabled = videoEnabled;
             this.detectionEnabled = detectionEnabled;
@@ -67,14 +68,12 @@ public final class SurveyStorageTips {
     @NonNull
     public static StorageEstimate estimateStorageNeeds(@NonNull Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_SURVEY_SETTINGS, Context.MODE_PRIVATE);
-        float surveyInterval = prefs.getFloat(
-                SettingsActivity.KEY_IRI_INTERVAL_METERS,
-                SettingsActivity.DEFAULT_IRI_INTERVAL_METERS);
-        boolean imageCaptureEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_IMAGE_CAPTURE, true);
-        boolean videoEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_VIDEO, true);
-        boolean detectionEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_DETECTION, true);
+        float captureInterval = prefs.getFloat(SettingsKeys.KEY_CAPTURE_INTERVAL, 5.0f);
+        boolean imageCaptureEnabled = prefs.getBoolean(SettingsKeys.KEY_ENABLE_IMAGE_CAPTURE, true);
+        boolean videoEnabled = prefs.getBoolean(SettingsKeys.KEY_ENABLE_VIDEO, true);
+        boolean detectionEnabled = prefs.getBoolean(SettingsKeys.KEY_ENABLE_DETECTION, true);
 
-        int estimatedImages = (int) (ESTIMATED_DISTANCE_KM * 1000 / surveyInterval);
+        int estimatedImages = (int) (ESTIMATED_DISTANCE_KM * 1000 / captureInterval);
         long imageBytes = imageCaptureEnabled ? estimatedImages * ESTIMATED_IMAGE_SIZE_BYTES : 0;
         long videoBytes = videoEnabled ? ESTIMATED_VIDEO_BYTES : 0;
         long metadataBytes = (long) (ESTIMATED_DISTANCE_KM * METADATA_BYTES_PER_KM);
@@ -83,7 +82,7 @@ public final class SurveyStorageTips {
                 imageBytes,
                 videoBytes,
                 metadataBytes,
-                surveyInterval,
+                captureInterval,
                 ESTIMATED_DISTANCE_KM,
                 videoEnabled,
                 detectionEnabled);
@@ -102,7 +101,7 @@ public final class SurveyStorageTips {
         tips.append(context.getString(R.string.storage_tips_intro));
         tips.append("\n");
 
-        if (estimate.surveyIntervalMeters < 20) {
+        if (estimate.captureIntervalMeters < 20) {
             tips.append("\n• ");
             tips.append(context.getString(R.string.storage_tip_interval));
         }
@@ -120,15 +119,16 @@ public final class SurveyStorageTips {
         return tips;
     }
 
+    /**
+     * The dialog no longer offers an "Open Settings" button: its only entry point is
+     * StorageSettingsFragment, so the reader is already inside Settings.
+     */
     public static void showTipsDialog(@NonNull Context context,
                                       @NonNull CharSequence message) {
         new AlertDialog.Builder(context)
                 .setTitle(R.string.storage_tips_title)
                 .setMessage(message)
                 .setPositiveButton(android.R.string.ok, null)
-                .setNegativeButton(R.string.open_settings, (d, w) -> {
-                    context.startActivity(new Intent(context, SettingsActivity.class));
-                })
                 .show();
     }
 }

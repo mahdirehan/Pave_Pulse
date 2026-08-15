@@ -64,8 +64,19 @@ public class YoloDetector implements AutoCloseable {
     public static final String DEFAULT_MODEL_PATH = "models/road_signs.tflite";
     public static final String DEFAULT_CLASSES_PATH = "models/classes.txt";
 
-    /** YOLOv8 default input size when exported with imgsz=320. */
-    public static final int INPUT_SIZE = 320;
+    /**
+     * Input size assumed until the model's own input tensor is read in
+     * {@link #introspectIO()}. Exporting at a different {@code imgsz} (416, 640)
+     * is therefore an asset swap - no code change here.
+     */
+    public static final int DEFAULT_INPUT_SIZE = 320;
+
+    /**
+     * Letterbox padding colour, matching Ultralytics' default fill. Using the same
+     * grey the model saw during training keeps the padded bands from reading as
+     * content.
+     */
+    private static final int LETTERBOX_FILL = 0xFF727272;  // 114,114,114
 
     private static final float DEFAULT_CONFIDENCE_THRESHOLD = 0.5f;
     private static final float DEFAULT_NMS_THRESHOLD = 0.45f;
@@ -81,16 +92,28 @@ public class YoloDetector implements AutoCloseable {
 
     private final List<String> classNames;
 
-    // Reusable buffers - allocated once at construction.
-    private final Bitmap resizedBitmap;
-    private final Canvas resizeCanvas;
+    /** Square input edge the model actually wants; read from its input tensor. */
+    private int inputSize = DEFAULT_INPUT_SIZE;
+
+    // Reusable buffers. Allocated provisionally at construction and re-allocated in
+    // introspectIO() once the model's real input size and dtype are known.
+    private Bitmap resizedBitmap;
+    private Canvas resizeCanvas;
     private final Rect srcRect = new Rect();
-    private final Rect dstRect = new Rect(0, 0, INPUT_SIZE, INPUT_SIZE);
-    // NOTE: inputBuffer is reallocated in introspectIO() once the model's input
-    // tensor type is known (float32 vs int8/uint8). The placeholder allocation
-    // here keeps the field non-null until then.
+    private final Rect dstRect = new Rect();
     private ByteBuffer inputBuffer;
-    private final int[] pixelBuffer = new int[INPUT_SIZE * INPUT_SIZE];
+    private int[] pixelBuffer;
+
+    // ==================== Letterbox state ====================
+    // Set by letterbox() on every frame and consumed by postprocess() to map boxes
+    // back out of the padded square. Single-threaded per detector, so plain fields.
+    /** Fraction of the square taken up by real image content, per axis. */
+    private float contentWidthNorm = 1f;
+    private float contentHeightNorm = 1f;
+    /** Padding before the content, as a fraction of the square, per axis. */
+    private float padXNorm = 0f;
+    private float padYNorm = 0f;
+    private boolean letterboxLogged = false;
 
     private float[][][] outputBuffer;
     private int numClasses;
@@ -125,13 +148,9 @@ public class YoloDetector implements AutoCloseable {
         this.classNames = loadClasses(ctx, classesAssetPath);
         Log.i(TAG, "Loaded " + classNames.size() + " class names from " + classesAssetPath);
 
-        // Pre-allocate reusable buffers. inputBuffer is sized provisionally
-        // for float32 and reallocated in introspectIO() once the model's
-        // actual input dtype is known.
-        this.resizedBitmap = Bitmap.createBitmap(INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888);
-        this.resizeCanvas = new Canvas(resizedBitmap);
-        this.inputBuffer = ByteBuffer.allocateDirect(INPUT_SIZE * INPUT_SIZE * 3 * 4)
-                .order(ByteOrder.nativeOrder());
+        // Provisional buffers at the default size. introspectIO() re-allocates them
+        // once the model's real input size and dtype are known.
+        allocateInputBuffers(DEFAULT_INPUT_SIZE, DataType.FLOAT32);
 
         // Initialize the interpreter with the best available backend.
         MappedByteBuffer modelBuffer = loadModelFile(ctx, modelAssetPath);
@@ -178,10 +197,13 @@ public class YoloDetector implements AutoCloseable {
     /**
      * Run YOLO inference on the supplied bitmap and return surviving detections.
      *
-     * <p>Bitmap is rescaled to {@value #INPUT_SIZE}x{@value #INPUT_SIZE} via the
-     * pre-allocated canvas - the input bitmap is not mutated. GPS coordinates
-     * are stored on each detection so downstream code can geo-reference results
-     * without re-reading the location service.
+     * <p>The bitmap is letterboxed into the model's square input via the
+     * pre-allocated canvas - the input bitmap is not mutated. Returned boxes are
+     * normalized to the <b>source</b> frame, with the letterbox padding already
+     * mapped out, so callers see coordinates in their own frame of reference.
+     *
+     * <p>GPS coordinates are stored on each detection so downstream code can
+     * geo-reference results without re-reading the location service.
      *
      * @param frame source camera frame (any size)
      * @param latitude  current GPS lat at frame time, or 0 if unknown
@@ -196,9 +218,8 @@ public class YoloDetector implements AutoCloseable {
         }
         long start = System.currentTimeMillis();
 
-        // 1. Resize source bitmap into our pre-allocated 320x320 canvas.
-        srcRect.set(0, 0, frame.getWidth(), frame.getHeight());
-        resizeCanvas.drawBitmap(frame, srcRect, dstRect, null);
+        // 1. Letterbox the source frame into the model's square input.
+        letterbox(frame);
 
         // 2. Pack pixels into model-appropriate input buffer (float32 or quantized).
         preprocess(resizedBitmap, inputBuffer);
@@ -321,13 +342,23 @@ public class YoloDetector implements AutoCloseable {
         // would divide by zero on quantize(). Treat scale==0 as "no scale".
         if (inputScale == 0f) inputScale = 1f;
 
-        int bytesPerChannel = (inputType == DataType.FLOAT32) ? 4 : 1;
-        int inputBytes = INPUT_SIZE * INPUT_SIZE * 3 * bytesPerChannel;
-        this.inputBuffer = ByteBuffer.allocateDirect(inputBytes).order(ByteOrder.nativeOrder());
+        // Read the spatial dimension from the model rather than assuming 320, so a
+        // model exported at imgsz=416/640 needs no code change. NHWC: [1,H,W,3].
+        int[] inShape = inT.shape();
+        int detectedSize = DEFAULT_INPUT_SIZE;
+        if (inShape.length == 4 && inShape[1] > 0 && inShape[1] == inShape[2]) {
+            detectedSize = inShape[1];
+        } else {
+            Log.w(TAG, "Unexpected input shape " + java.util.Arrays.toString(inShape)
+                    + " - assuming " + DEFAULT_INPUT_SIZE);
+        }
+        allocateInputBuffers(detectedSize, inputType);
+
         Log.i(TAG, "Model input: type=" + inputType
-                + " shape=" + java.util.Arrays.toString(inT.shape())
+                + " shape=" + java.util.Arrays.toString(inShape)
+                + " inputSize=" + inputSize
                 + " scale=" + inputScale + " zeroPoint=" + inputZeroPoint
-                + " buf=" + inputBytes + " bytes");
+                + " buf=" + inputBuffer.capacity() + " bytes");
 
         Tensor outT = interpreter.getOutputTensor(0);
         int[] shape = outT.shape();
@@ -409,6 +440,65 @@ public class YoloDetector implements AutoCloseable {
     // ==================== Preprocessing ====================
 
     /**
+     * Scale the frame into the square model input <b>preserving aspect ratio</b>,
+     * centring it and filling the leftover bands with {@link #LETTERBOX_FILL}.
+     *
+     * <p>This replaces a plain stretch to the square. A 16:9 camera frame squeezed
+     * into a square is compressed ~1.78x horizontally, so circular signs reached the
+     * model as ellipses it was never trained on. Ultralytics letterboxes during both
+     * training and validation; matching it here removes that train/serve skew.
+     *
+     * <p>Records the scale and padding as normalized fractions so
+     * {@link #postprocess} can map boxes back into source-frame coordinates.
+     */
+    private void letterbox(@NonNull Bitmap frame) {
+        int srcW = frame.getWidth();
+        int srcH = frame.getHeight();
+        if (srcW <= 0 || srcH <= 0) return;
+
+        float scale = Math.min((float) inputSize / srcW, (float) inputSize / srcH);
+        int scaledW = Math.max(1, Math.round(srcW * scale));
+        int scaledH = Math.max(1, Math.round(srcH * scale));
+        int padX = (inputSize - scaledW) / 2;
+        int padY = (inputSize - scaledH) / 2;
+
+        contentWidthNorm = (float) scaledW / inputSize;
+        contentHeightNorm = (float) scaledH / inputSize;
+        padXNorm = (float) padX / inputSize;
+        padYNorm = (float) padY / inputSize;
+
+        // Only the padding bands need clearing, but the whole canvas is one cheap
+        // fill and avoids stale content bleeding through on a size change.
+        resizeCanvas.drawColor(LETTERBOX_FILL);
+        srcRect.set(0, 0, srcW, srcH);
+        dstRect.set(padX, padY, padX + scaledW, padY + scaledH);
+        resizeCanvas.drawBitmap(frame, srcRect, dstRect, null);
+
+        if (!letterboxLogged) {
+            letterboxLogged = true;
+            Log.i(TAG, "Letterbox: src=" + srcW + "x" + srcH
+                    + " -> " + scaledW + "x" + scaledH
+                    + " in " + inputSize + "x" + inputSize
+                    + " pad=(" + padX + "," + padY + ")");
+        }
+    }
+
+    /** (Re)allocate the input-side buffers for a given square size and dtype. */
+    private void allocateInputBuffers(int size, @NonNull DataType type) {
+        if (resizedBitmap != null && !resizedBitmap.isRecycled()) {
+            resizedBitmap.recycle();
+        }
+        this.inputSize = size;
+        this.resizedBitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        this.resizeCanvas = new Canvas(resizedBitmap);
+        this.pixelBuffer = new int[size * size];
+        int bytesPerChannel = (type == DataType.FLOAT32) ? 4 : 1;
+        this.inputBuffer = ByteBuffer
+                .allocateDirect(size * size * 3 * bytesPerChannel)
+                .order(ByteOrder.nativeOrder());
+    }
+
+    /**
      * Pack ARGB_8888 pixels into the model's input buffer in NHWC order.
      * The encoding depends on the model's input dtype:
      * <ul>
@@ -420,7 +510,7 @@ public class YoloDetector implements AutoCloseable {
      */
     private void preprocess(@NonNull Bitmap bitmap, @NonNull ByteBuffer outBuffer) {
         outBuffer.rewind();
-        bitmap.getPixels(pixelBuffer, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE);
+        bitmap.getPixels(pixelBuffer, 0, inputSize, 0, 0, inputSize, inputSize);
 
         if (inputType == DataType.FLOAT32) {
             for (int i = 0; i < pixelBuffer.length; i++) {
@@ -522,16 +612,20 @@ public class YoloDetector implements AutoCloseable {
 
             if (bestClass < 0 || bestScore < confidenceThreshold) continue;
 
-            // Ultralytics may export boxes in pixel space (0..INPUT_SIZE). Normalize.
+            // Ultralytics may export boxes in pixel space (0..inputSize). Normalize.
             if (cx > 1.5f || cy > 1.5f) {
-                cx /= INPUT_SIZE; cy /= INPUT_SIZE;
-                w  /= INPUT_SIZE; h  /= INPUT_SIZE;
+                cx /= inputSize; cy /= inputSize;
+                w  /= inputSize; h  /= inputSize;
             }
 
-            float x1 = clamp01(cx - w / 2f);
-            float y1 = clamp01(cy - h / 2f);
-            float x2 = clamp01(cx + w / 2f);
-            float y2 = clamp01(cy + h / 2f);
+            // Boxes are normalized to the letterboxed square. Undo the padding and
+            // scale so they are normalized to the source frame instead. Clamping
+            // must happen after this mapping - clamping in letterbox space would
+            // pin boxes to the padding bands rather than to the image edge.
+            float x1 = unpadX(cx - w / 2f);
+            float y1 = unpadY(cy - h / 2f);
+            float x2 = unpadX(cx + w / 2f);
+            float y2 = unpadY(cy + h / 2f);
             if (x2 <= x1 || y2 <= y1) continue;
 
             candidates.add(new RawDetection(x1, y1, x2, y2, bestClass, bestScore));
@@ -576,6 +670,22 @@ public class YoloDetector implements AutoCloseable {
         if (v < 0f) return 0f;
         if (v > 1f) return 1f;
         return v;
+    }
+
+    /**
+     * Map an x coordinate from letterbox-normalized space to source-frame
+     * normalized space, then clamp. Inverse of the padding applied in
+     * {@link #letterbox}.
+     */
+    private float unpadX(float xLetterboxed) {
+        if (contentWidthNorm <= 0f) return clamp01(xLetterboxed);
+        return clamp01((xLetterboxed - padXNorm) / contentWidthNorm);
+    }
+
+    /** Vertical counterpart of {@link #unpadX}. */
+    private float unpadY(float yLetterboxed) {
+        if (contentHeightNorm <= 0f) return clamp01(yLetterboxed);
+        return clamp01((yLetterboxed - padYNorm) / contentHeightNorm);
     }
 
     /**

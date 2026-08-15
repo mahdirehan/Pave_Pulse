@@ -12,18 +12,21 @@ public final class SurveyUploadStages {
 
     public static final String STAGE_SURVEY = "survey";
     public static final String STAGE_IMAGES = "images";
+    public static final String STAGE_DETECTIONS = "detections";
     public static final String STAGE_VIDEO = "video";
     public static final String STAGE_SENSOR = "sensor";
 
     public boolean surveyUploaded;
     public boolean imagesUploaded;
+    public boolean detectionsUploaded;
     public boolean videoUploaded;
     public boolean sensorUploaded;
     @Nullable public Integer supabaseSurveyId;
     @Nullable public String lastError;
 
     public boolean isFullyComplete() {
-        return surveyUploaded && imagesUploaded && videoUploaded && sensorUploaded;
+        return surveyUploaded && imagesUploaded && detectionsUploaded
+                && videoUploaded && sensorUploaded;
     }
 
     @NonNull
@@ -32,6 +35,7 @@ public final class SurveyUploadStages {
         try {
             json.put("surveyUploaded", surveyUploaded);
             json.put("imagesUploaded", imagesUploaded);
+            json.put("detectionsUploaded", detectionsUploaded);
             json.put("videoUploaded", videoUploaded);
             json.put("sensorUploaded", sensorUploaded);
             if (supabaseSurveyId != null) {
@@ -49,6 +53,7 @@ public final class SurveyUploadStages {
     public static void applyFromJson(@NonNull JSONObject json, @NonNull SurveyUploadStages stages) {
         stages.surveyUploaded = json.optBoolean("surveyUploaded", false);
         stages.imagesUploaded = json.optBoolean("imagesUploaded", false);
+        stages.detectionsUploaded = json.optBoolean("detectionsUploaded", false);
         stages.videoUploaded = json.optBoolean("videoUploaded", false);
         stages.sensorUploaded = json.optBoolean("sensorUploaded", false);
         if (json.has("supabaseSurveyId") && !json.isNull("supabaseSurveyId")) {
