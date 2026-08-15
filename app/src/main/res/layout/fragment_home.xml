@@ -19,8 +19,6 @@
             android:layout_width="match_parent"
             android:layout_height="?attr/actionBarSize"
             android:background="@color/primary"
-            app:navigationIcon="@drawable/ic_menu"
-            app:navigationIconTint="@color/white"
             app:title="Paveagent"
             app:titleTextColor="@color/white"
             app:titleTextAppearance="@style/TextAppearance.Paveagent.Headline2" />
@@ -38,7 +36,7 @@
             android:layout_height="wrap_content"
             android:orientation="vertical"
             android:padding="16dp"
-            android:paddingBottom="80dp">
+            android:paddingBottom="16dp">
 
             <!-- Dashboard Title -->
             <TextView
@@ -174,17 +172,7 @@
 
     </androidx.core.widget.NestedScrollView>
 
-    <!-- Bottom Navigation -->
-    <com.google.android.material.bottomnavigation.BottomNavigationView
-        android:id="@+id/bottomNavigation"
-        android:layout_width="match_parent"
-        android:layout_height="64dp"
-        android:layout_gravity="bottom"
-        android:background="@color/surface"
-        app:itemIconTint="@color/bottom_nav_color"
-        app:itemTextColor="@color/bottom_nav_color"
-        app:labelVisibilityMode="labeled"
-        app:menu="@menu/bottom_navigation"
-        app:elevation="8dp" />
+    <!-- The bottom navigation bar lives in activity_main.xml: it is persistent across
+         all three tabs, so it cannot be owned by any one of them. -->
 
 </androidx.coordinatorlayout.widget.CoordinatorLayout>

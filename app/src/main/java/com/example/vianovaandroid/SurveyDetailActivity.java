@@ -9,6 +9,10 @@ import java.text.SimpleDateFormat;
 import java.util.Locale;
 
 public class SurveyDetailActivity extends AppCompatActivity {
+
+    /** Intent extra carrying the survey to display. Value matches the pre-existing literal. */
+    public static final String EXTRA_SURVEY_ID = "survey_id";
+
     private static final String TAG = "SurveyDetailActivity";
     private SimpleDateFormat dateFormat = new SimpleDateFormat("MMM dd, yyyy HH:mm:ss a", Locale.US);
 
@@ -26,7 +30,7 @@ public class SurveyDetailActivity extends AppCompatActivity {
         }
 
         // Get survey ID from intent
-        String surveyId = getIntent().getStringExtra("survey_id");
+        String surveyId = getIntent().getStringExtra(EXTRA_SURVEY_ID);
         if (surveyId != null) {
             loadAndDisplaySurveyDetails(surveyId);
         }

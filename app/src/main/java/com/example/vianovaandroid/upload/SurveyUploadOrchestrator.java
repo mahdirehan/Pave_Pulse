@@ -132,6 +132,67 @@ public class SurveyUploadOrchestrator {
             int surveyDbId,
             @NonNull Callback callback
     ) {
+        if (stages.detectionsUploaded) {
+            continueAfterDetections(survey, stages, surveyDbId, callback);
+            return;
+        }
+
+        File surveyDir = new File(
+                context.getExternalFilesDir(null),
+                "surveys/" + survey.getSurveyId()
+        );
+        boolean pciMode = false;
+        try {
+            File metadataFile = new File(surveyDir, "metadata.json");
+            if (metadataFile.exists()) {
+                StringBuilder sb = new StringBuilder();
+                try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                        new java.io.FileReader(metadataFile))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        sb.append(line);
+                    }
+                }
+                pciMode = new JSONObject(sb.toString()).optBoolean("pciMode", false);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Could not read pciMode from metadata", e);
+        }
+
+        supabaseClient.uploadSurveyDetections(
+                survey.getSurveyId(),
+                surveyDbId,
+                surveyDir,
+                pciMode,
+                new SupabaseClient.SupabaseCallback() {
+                    @Override
+                    public void onSuccess(JSONObject result) {
+                        stages.detectionsUploaded = true;
+                        SurveyCatalog.persistUploadStages(context, survey.getSurveyId(), stages);
+                        callback.onStageComplete(SurveyUploadStages.STAGE_DETECTIONS);
+                        continueAfterDetections(survey, stages, surveyDbId, callback);
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        // Match finishWithDetections: detections are best-effort.
+                        Log.e(TAG, "Detections stage failed (continuing): " + message);
+                        stages.detectionsUploaded = true;
+                        stages.lastError = message;
+                        SurveyCatalog.persistUploadStages(context, survey.getSurveyId(), stages);
+                        callback.onStageComplete(SurveyUploadStages.STAGE_DETECTIONS);
+                        continueAfterDetections(survey, stages, surveyDbId, callback);
+                    }
+                }
+        );
+    }
+
+    private void continueAfterDetections(
+            @NonNull SurveyData survey,
+            @NonNull SurveyUploadStages stages,
+            int surveyDbId,
+            @NonNull Callback callback
+    ) {
         if (stages.videoUploaded) {
             continueAfterVideo(survey, stages, surveyDbId, callback);
             return;

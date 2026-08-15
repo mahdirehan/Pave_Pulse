@@ -1,5 +1,8 @@
 package com.example.vianovaandroid.survey;
 
+import com.example.vianovaandroid.settings.CaptureModeInterlock;
+import com.example.vianovaandroid.settings.SettingsKeys;
+
 import android.Manifest;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -21,9 +24,10 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.app.ActivityCompat;
 
-import com.example.vianovaandroid.SettingsActivity;
 import com.example.vianovaandroid.detection.Detection;
 import com.example.vianovaandroid.detection.DetectionMetadata;
+import com.example.vianovaandroid.detection.SignSighting;
+import com.example.vianovaandroid.detection.SignTracker;
 import com.example.vianovaandroid.telemetry.AppErrorLogger;
 import com.google.android.gms.location.FusedLocationProviderClient;
 import com.google.android.gms.location.LocationCallback;
@@ -37,6 +41,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
 /**
  * SurveyManager - Handles GPS, Sensor data collection and survey recording.
@@ -94,11 +103,46 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     private Location lastLocation = null;
     
     // ==================== Image Capture Settings ====================
-    private static final String PREFS_SURVEY_SETTINGS = "survey_settings";
+    private static final String PREFS_SURVEY_SETTINGS = SettingsKeys.PREFS_SURVEY_SETTINGS;
+    private static final String KEY_CAPTURE_INTERVAL = SettingsKeys.KEY_CAPTURE_INTERVAL;
+    private static final float DEFAULT_CAPTURE_INTERVAL = SettingsKeys.DEFAULT_CAPTURE_INTERVAL;
     private static final float GPS_ACCURACY_THRESHOLD = 20.0f; // Only use accurate locations
     
     private Location lastCaptureLocation = null;
     private int imagesCaptured = 0;
+    private float captureIntervalMeters = DEFAULT_CAPTURE_INTERVAL;
+
+    // ==================== PCI capture mode ====================
+    // NOTE: captureIntervalMeters is deliberately NOT reused for PCI. It also drives
+    // checkAndRecordInterval(), so overloading it would silently change IRI interval
+    // segmentation. PCI keeps its own interval and only checkAndTriggerImageCapture reads it.
+    private boolean pciMode = false;
+    /** True when this survey runs the sign detector; false in PCI mode or with detection off. */
+    private boolean detectionActive = false;
+    /** User-configured PCI spacing in metres. */
+    private float pciIntervalMeters = SettingsKeys.DEFAULT_PCI_CAPTURE_INTERVAL;
+    /**
+     * Spacing actually in force. Captures are serial, so the tightest achievable spacing is
+     * speed x shutter latency; when the configured interval is below that we widen rather than
+     * drop triggers, which keeps coverage uniform instead of stuttering.
+     */
+    private volatile float pciEffectiveIntervalMeters = SettingsKeys.DEFAULT_PCI_CAPTURE_INTERVAL;
+    /** Smoothed shutter-to-file latency reported by the fragment. 0 until the first capture. */
+    private volatile double pciCaptureLatencyMs = 0.0;
+    private static final float PCI_PACE_SAFETY = 1.2f;   // absorbs 1-2 Hz GPS quantisation
+    private float pciMountHeightM = SettingsKeys.DEFAULT_PCI_MOUNT_HEIGHT_M;
+    private int pciRecordsWritten = 0;
+    private int pciSkippedTriggers = 0;
+    @Nullable private String pciImageResolution = null;
+    private int pciJpegQuality = 0;
+
+    // Mount pitch/roll, averaged from gravity over a short stationary window at survey start.
+    private long mountPitchSampleUntilMs = 0L;
+    private double gravitySumX = 0, gravitySumY = 0, gravitySumZ = 0;
+    private int gravitySampleCount = 0;
+    private float mountPitchDeg = 0f;
+    private float mountRollDeg = 0f;
+    private boolean mountPitchValid = false;
 
     // ==================== Video Capture Result ====================
     // Populated by SurveyForegroundService on VideoRecordEvent.Finalize. Read at stopSurvey()
@@ -120,8 +164,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     private static final int MIN_IRI_SAMPLES = 8;
     private static final float PARTIAL_WINDOW_DISTANCE_FRACTION = 0.5f;
 
-    private float iriAlpha = SettingsActivity.DEFAULT_IRI_ALPHA;
-    private float iriBeta = SettingsActivity.DEFAULT_IRI_BETA;
+    private float iriAlpha = SettingsKeys.DEFAULT_IRI_ALPHA;
+    private float iriBeta = SettingsKeys.DEFAULT_IRI_BETA;
     private float iriIntervalMeters = DEFAULT_IRI_INTERVAL_METERS;
     
     // Advanced settings
@@ -130,10 +174,10 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     private float vehicleMultiplier = 1.0f;
     
     // IRI Calibration parameters
-    private float noiseThreshold = SettingsActivity.DEFAULT_NOISE_THRESHOLD;
-    private float calibrationFactor = SettingsActivity.DEFAULT_CALIBRATION_FACTOR;
-    private float baselineOffset = SettingsActivity.DEFAULT_BASELINE_OFFSET;
-    private float gravityFilterAlpha = SettingsActivity.DEFAULT_GRAVITY_FILTER_ALPHA;
+    private float noiseThreshold = SettingsKeys.DEFAULT_NOISE_THRESHOLD;
+    private float calibrationFactor = SettingsKeys.DEFAULT_CALIBRATION_FACTOR;
+    private float baselineOffset = SettingsKeys.DEFAULT_BASELINE_OFFSET;
+    private float gravityFilterAlpha = SettingsKeys.DEFAULT_GRAVITY_FILTER_ALPHA;
     
     // Buffer for vertical acceleration readings within the current distance window
     private final List<Float> verticalAccelBuffer = new ArrayList<>();
@@ -181,7 +225,31 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     @Nullable private IriSamplesStreamWriter iriSamplesWriter;
     @Nullable private GpsStreamWriter gpsWriter;
     @Nullable private DetectionStreamWriter detectionWriter;
+
+    // ==================== Sign inventory ====================
+    /** Collapses the live detection stream into unique-sign sightings. Null when off. */
+    @Nullable private SignTracker signTracker;
+    @Nullable private SignSightingWriter signSightingWriter;
+    private boolean signInventoryEnabled = true;
+    private int signMinFrames = SettingsKeys.DEFAULT_SIGN_MIN_FRAMES;
+    private float signMergeRadiusM = SettingsKeys.DEFAULT_SIGN_MERGE_RADIUS_M;
+    @Nullable private PciStreamWriter pciWriter;
+    /**
+     * PCI records are written off the main thread. The other stream writers flush from
+     * onLocationChanged (main looper) at 1-2 Hz, which is tolerable; adding a second write
+     * into the capture-completion path would inflate the very latency measurement that
+     * drives PCI pacing.
+     */
+    @Nullable private ExecutorService pciExecutor;
     @Nullable private File currentSurveyDir;
+
+    // ==================== Per-survey logging ====================
+    /** Event log written into the survey folder; null if the folder could not be opened. */
+    @Nullable private SurveyLogger surveyLogger;
+    /** Sequential, device-local survey number. 0 until a survey starts. */
+    private int currentSurveyNumber;
+    /** Guards the one-shot "first GPS fix" line so it is not written on every update. */
+    private boolean firstFixLogged;
 
     private static final long CHECKPOINT_INTERVAL_MS = 30_000L;
     private static final double CHECKPOINT_DISTANCE_KM = 0.5;
@@ -457,12 +525,18 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             return;
         }
         
-        LocationRequest locationRequest = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000)
-                .setMinUpdateIntervalMillis(500)
+        // PCI intervals are metres, not tens of metres, so a 1 Hz fix can overshoot the
+        // trigger point badly at speed. Ask for 2 Hz. Most GNSS chipsets still fix at 1 Hz and
+        // the fused provider interpolates the rest, but the trigger latency halves either way.
+        long intervalMs    = pciMode ? 500L : 1000L;
+        long minIntervalMs = pciMode ? 250L : 500L;
+        LocationRequest locationRequest =
+                new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
+                .setMinUpdateIntervalMillis(minIntervalMs)
                 .build();
-        
+
         fusedLocationClient.requestLocationUpdates(locationRequest, locationCallback, Looper.getMainLooper());
-        Log.d(TAG, "Location updates started");
+        Log.d(TAG, "Location updates started (interval=" + intervalMs + "ms, pciMode=" + pciMode + ")");
     }
     
     /**
@@ -503,6 +577,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     public synchronized void startSurvey(String surveyName) {
         this.currentSurveyName = surveyName;
         this.currentSurveyId = "survey_" + System.currentTimeMillis();
+        this.currentSurveyNumber = SurveyNumberStore.allocate(context);
+        this.firstFixLogged = false;
         this.isRecording = true;
         this.isPaused = false;
         this.isAutoPaused = false;
@@ -538,29 +614,62 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         this.lastIntervalEndLocation = null; // Reset interval tracking (independent of image capture)
         
         SharedPreferences surveyPrefs = context.getSharedPreferences(PREFS_SURVEY_SETTINGS, Context.MODE_PRIVATE);
+        this.captureIntervalMeters = surveyPrefs.getFloat(KEY_CAPTURE_INTERVAL, DEFAULT_CAPTURE_INTERVAL);
+
+        // PCI capture mode - separate interval, own counters, mount metadata.
+        this.pciMode = surveyPrefs.getBoolean(SettingsKeys.KEY_PCI_MODE, false);
+        // Resolved through the interlock so this agrees with what ActiveSurveyFragment
+        // hands the foreground service, including for prefs written before the interlock.
+        this.detectionActive = CaptureModeInterlock.isDetectionActive(surveyPrefs);
+        this.signInventoryEnabled = surveyPrefs.getBoolean(
+                SettingsKeys.KEY_SIGN_INVENTORY_ENABLED,
+                SettingsKeys.DEFAULT_SIGN_INVENTORY_ENABLED);
+        this.signMinFrames = surveyPrefs.getInt(
+                SettingsKeys.KEY_SIGN_MIN_FRAMES, SettingsKeys.DEFAULT_SIGN_MIN_FRAMES);
+        this.signMergeRadiusM = surveyPrefs.getFloat(
+                SettingsKeys.KEY_SIGN_MERGE_RADIUS_M, SettingsKeys.DEFAULT_SIGN_MERGE_RADIUS_M);
+        this.pciIntervalMeters = surveyPrefs.getFloat(
+                SettingsKeys.KEY_PCI_CAPTURE_INTERVAL,
+                SettingsKeys.DEFAULT_PCI_CAPTURE_INTERVAL);
+        this.pciMountHeightM = surveyPrefs.getFloat(
+                SettingsKeys.KEY_PCI_MOUNT_HEIGHT_M,
+                SettingsKeys.DEFAULT_PCI_MOUNT_HEIGHT_M);
+        this.pciEffectiveIntervalMeters = pciIntervalMeters;
+        this.pciCaptureLatencyMs = 0.0;
+        this.pciRecordsWritten = 0;
+        this.pciSkippedTriggers = 0;
+        this.pciImageResolution = null;
+        this.pciJpegQuality = 0;
+        this.mountPitchValid = false;
+        this.mountPitchDeg = 0f;
+        this.mountRollDeg = 0f;
+        this.gravitySumX = this.gravitySumY = this.gravitySumZ = 0;
+        this.gravitySampleCount = 0;
+        // Sample gravity for ~2 s to derive the mount angle; only accepted while stationary.
+        this.mountPitchSampleUntilMs = pciMode ? System.currentTimeMillis() + 2000L : 0L;
         this.iriIntervalMeters = snapIriIntervalMeters(
-                surveyPrefs.getFloat(SettingsActivity.KEY_IRI_INTERVAL_METERS, DEFAULT_IRI_INTERVAL_METERS));
+                surveyPrefs.getFloat(SettingsKeys.KEY_IRI_INTERVAL_METERS, DEFAULT_IRI_INTERVAL_METERS));
         
         // Load Advanced Settings
-        this.iriAlpha = surveyPrefs.getFloat("iri_alpha", SettingsActivity.DEFAULT_IRI_ALPHA);
-        this.iriBeta = surveyPrefs.getFloat("iri_beta", SettingsActivity.DEFAULT_IRI_BETA);
+        this.iriAlpha = surveyPrefs.getFloat("iri_alpha", SettingsKeys.DEFAULT_IRI_ALPHA);
+        this.iriBeta = surveyPrefs.getFloat("iri_beta", SettingsKeys.DEFAULT_IRI_BETA);
         this.minSpeedKmh = surveyPrefs.getFloat("speed_min_kmh", 20f);
         this.maxSpeedKmh = surveyPrefs.getFloat("speed_max_kmh", 100f);
 
         this.autoPauseEnabled = surveyPrefs.getBoolean(
-                SettingsActivity.KEY_AUTO_PAUSE_ENABLED, true);
+                SettingsKeys.KEY_AUTO_PAUSE_ENABLED, true);
         this.autoPauseDwellSeconds = surveyPrefs.getInt(
-                SettingsActivity.KEY_AUTO_PAUSE_DWELL_SECONDS,
-                SettingsActivity.DEFAULT_AUTO_PAUSE_DWELL_SECONDS);
+                SettingsKeys.KEY_AUTO_PAUSE_DWELL_SECONDS,
+                SettingsKeys.DEFAULT_AUTO_PAUSE_DWELL_SECONDS);
         this.autoPauseResumeSpeedKmh = surveyPrefs.getFloat(
-                SettingsActivity.KEY_AUTO_PAUSE_RESUME_SPEED_KMH,
-                SettingsActivity.DEFAULT_AUTO_PAUSE_RESUME_SPEED_KMH);
+                SettingsKeys.KEY_AUTO_PAUSE_RESUME_SPEED_KMH,
+                SettingsKeys.DEFAULT_AUTO_PAUSE_RESUME_SPEED_KMH);
         
         // Load IRI Calibration Settings
-        this.noiseThreshold = surveyPrefs.getFloat("noise_threshold", SettingsActivity.DEFAULT_NOISE_THRESHOLD);
-        this.calibrationFactor = surveyPrefs.getFloat("iri_calibration_factor", SettingsActivity.DEFAULT_CALIBRATION_FACTOR);
-        this.baselineOffset = surveyPrefs.getFloat("iri_baseline_offset", SettingsActivity.DEFAULT_BASELINE_OFFSET);
-        this.gravityFilterAlpha = surveyPrefs.getFloat("gravity_filter_alpha", SettingsActivity.DEFAULT_GRAVITY_FILTER_ALPHA);
+        this.noiseThreshold = surveyPrefs.getFloat("noise_threshold", SettingsKeys.DEFAULT_NOISE_THRESHOLD);
+        this.calibrationFactor = surveyPrefs.getFloat("iri_calibration_factor", SettingsKeys.DEFAULT_CALIBRATION_FACTOR);
+        this.baselineOffset = surveyPrefs.getFloat("iri_baseline_offset", SettingsKeys.DEFAULT_BASELINE_OFFSET);
+        this.gravityFilterAlpha = surveyPrefs.getFloat("gravity_filter_alpha", SettingsKeys.DEFAULT_GRAVITY_FILTER_ALPHA);
         
         // Determine Vehicle Multiplier
         int vehicleType = surveyPrefs.getInt("vehicle_type", 0); 
@@ -594,6 +703,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         
         // Initialize stream writers for incremental disk persistence (crash recovery)
         closeStreamWriters();
+        // A previous survey killed without stopSurvey() can leave its log open.
+        closeSurveyLogger();
         stopCheckpointTimer();
         lastCheckpointDistanceKm = 0.0;
         try {
@@ -602,12 +713,33 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             if (!currentSurveyDir.exists()) {
                 currentSurveyDir.mkdirs();
             }
+            // Opened before the other writers so their failures land in the survey's own log.
+            surveyLogger = SurveyLogger.open(currentSurveyDir, currentSurveyNumber);
+            logSurveyConfig();
             intervalWriter = new IntervalStreamWriter(currentSurveyDir);
             intervalsFilePath = intervalWriter.getOutputFile();
             iriWriter = new IriStreamWriter(currentSurveyDir);
             iriSamplesWriter = new IriSamplesStreamWriter(currentSurveyDir);
             gpsWriter = new GpsStreamWriter(currentSurveyDir);
-            detectionWriter = new DetectionStreamWriter(currentSurveyDir);
+            // Only opened when the detector will actually run. A PCI survey has detection
+            // forced off upstream, so an unconditional open left an empty detections.jsonl
+            // behind - and the upload path treats that file's existence as "this survey
+            // recorded signs". Gating it here keeps the two pipelines separate on disk.
+            if (detectionActive) {
+                detectionWriter = new DetectionStreamWriter(currentSurveyDir);
+                // Same gate as detections.jsonl: only open the file when something
+                // will actually write to it, so its presence stays meaningful.
+                if (signInventoryEnabled) {
+                    signSightingWriter = new SignSightingWriter(currentSurveyDir);
+                    signTracker = new SignTracker(currentSurveyId,
+                            SignTracker.DEFAULT_GAP_MS, signMergeRadiusM, signMinFrames);
+                    signTracker.setSightingListener(this::onSignSightingClosed);
+                }
+            }
+            if (pciMode) {
+                pciWriter = new PciStreamWriter(currentSurveyDir);
+                pciExecutor = Executors.newSingleThreadExecutor();
+            }
             sessionWriter = new SurveySessionWriter(currentSurveyDir);
             sessionWriter.writeInitialSession(buildSessionSnapshot());
             startCheckpointTimer();
@@ -615,12 +747,23 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         } catch (IOException e) {
             Log.e(TAG, "Failed to initialize stream writers", e);
             AppErrorLogger.recordError(context, e, TAG);
+            if (surveyLogger != null) {
+                surveyLogger.logError("stream writers failed to initialize -- "
+                        + "this survey will record nothing to disk", e);
+            }
             intervalWriter = null;
             intervalsFilePath = null;
             iriWriter = null;
             iriSamplesWriter = null;
             gpsWriter = null;
             detectionWriter = null;
+            signSightingWriter = null;
+            signTracker = null;
+            pciWriter = null;
+            if (pciExecutor != null) {
+                pciExecutor.shutdownNow();
+                pciExecutor = null;
+            }
             sessionWriter = null;
         }
 
@@ -636,9 +779,32 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             currentListener.onRecordingStateChanged(true);
         }
         
-        Log.d(TAG, "Survey started: " + surveyName + " (ID: " + currentSurveyId + ")");
+        Log.d(TAG, "Survey started: " + surveyName + " (ID: " + currentSurveyId
+                + ", #" + currentSurveyNumber + ")");
     }
-    
+
+    /**
+     * Opens the survey log with the settings this run will use. Recorded up front because the
+     * settings can be changed between surveys, and a log that omits them cannot explain why one
+     * survey produced intervals and the next did not.
+     */
+    private void logSurveyConfig() {
+        if (surveyLogger == null) {
+            return;
+        }
+        surveyLogger.logSurveyStart(currentSurveyId, currentSurveyName, currentSurveyNumber);
+        surveyLogger.log("  capture=%.0fm  iriInterval=%.0fm  pciMode=%b%s",
+                captureIntervalMeters,
+                iriIntervalMeters,
+                pciMode,
+                pciMode ? String.format(Locale.US, " pciInterval=%.0fm", pciIntervalMeters) : "");
+        surveyLogger.log("  autoPause=%b dwell=%ds resumeAt=%.0fkm/h",
+                autoPauseEnabled, autoPauseDwellSeconds, autoPauseResumeSpeedKmh);
+        surveyLogger.log("  iri alpha=%.2f beta=%.2f vehicleMult=%.2f speedWindow=%.0f-%.0fkm/h",
+                iriAlpha, iriBeta, vehicleMultiplier, minSpeedKmh, maxSpeedKmh);
+        surveyLogger.log("  waiting for first GPS fix...");
+    }
+
     /**
      * Get current survey ID
      */
@@ -649,6 +815,11 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     @Nullable
     public String getCurrentSurveyName() {
         return currentSurveyName;
+    }
+
+    /** Sequential number of the survey being recorded; 0 when idle. */
+    public int getCurrentSurveyNumber() {
+        return currentSurveyNumber;
     }
     
     /**
@@ -676,11 +847,208 @@ public class SurveyManager implements SensorEventListener, LocationListener {
      * @param capturedLocation The location where the image was successfully captured
      */
     public void confirmImageCaptureSuccess(Location capturedLocation) {
+        confirmImageCaptureSuccess(capturedLocation, null, Float.NaN, null, 0L);
+    }
+
+    /**
+     * PCI-aware capture confirmation. Also emits the {@code pci.jsonl} record and feeds the
+     * measured shutter latency back into the adaptive interval.
+     *
+     * <p>{@code distanceFromLastM} is computed here, on the line before
+     * {@code lastCaptureLocation} is reassigned - the only race-free point, since that field
+     * advances only on success. The value is therefore the true ground distance between
+     * consecutive <em>saved</em> images, so a widened or skipped interval is recorded
+     * honestly rather than assumed to be the configured spacing.
+     *
+     * @param filename          name of the JPEG just written, or null outside PCI mode
+     * @param headingDeg        true-north bearing at capture time, or NaN
+     * @param captureLatencyMs  shutter-to-file latency for this capture, or 0 if not measured
+     */
+    public void confirmImageCaptureSuccess(@Nullable Location capturedLocation,
+                                           @Nullable String filename,
+                                           float headingDeg,
+                                           @Nullable String headingSource,
+                                           long captureLatencyMs) {
+        float distanceFromLastM = 0f;
+        if (capturedLocation != null && lastCaptureLocation != null) {
+            distanceFromLastM = lastCaptureLocation.distanceTo(capturedLocation);
+        }
         if (capturedLocation != null) {
             lastCaptureLocation = capturedLocation;
         }
         imagesCaptured++;
         Log.d(TAG, "Image capture confirmed - lastCaptureLocation updated, total: " + imagesCaptured);
+
+        if (surveyLogger != null) {
+            surveyLogger.log("image #%d  %s  %.1fm since last  accuracy=%.0fm%s",
+                    imagesCaptured,
+                    filename != null ? filename : "(unnamed)",
+                    distanceFromLastM,
+                    currentAccuracy,
+                    captureLatencyMs > 0
+                            ? String.format(Locale.US, "  shutter=%dms", captureLatencyMs) : "");
+        }
+
+        if (!pciMode) return;
+
+        if (captureLatencyMs > 0) {
+            noteCaptureLatency(captureLatencyMs);
+        }
+        final PciStreamWriter writer = pciWriter;
+        final ExecutorService exec = pciExecutor;
+        if (writer == null || exec == null || exec.isShutdown()
+                || capturedLocation == null || filename == null) {
+            return;
+        }
+        pciRecordsWritten++;
+        final int seq = pciRecordsWritten;
+        final float dist = distanceFromLastM;
+        final double lat = capturedLocation.getLatitude();
+        final double lng = capturedLocation.getLongitude();
+        final float acc = capturedLocation.getAccuracy();
+        final float spd = currentSpeed;
+        final long ts = capturedLocation.getTime();
+        try {
+            exec.execute(() -> {
+                try {
+                    writer.writeRecord(seq, filename, ts, lat, lng, acc,
+                            headingDeg, headingSource, spd, dist);
+                } catch (IOException e) {
+                    Log.e(TAG, "pci.jsonl write failed for " + filename, e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // Survey is stopping. Roll the counter back so it keeps matching pci.jsonl.
+            pciRecordsWritten--;
+            Log.w(TAG, "PCI writer shutting down, dropped record for " + filename);
+        }
+    }
+
+    // ==================== PCI pacing ====================
+
+    /**
+     * Feed the measured shutter latency in and recompute the spacing that is actually
+     * achievable. Captures are serial, so two successive images cannot be closer together
+     * than {@code speed x latency}; below that the configured interval is unattainable and we
+     * widen rather than drop triggers, keeping image spacing uniform.
+     */
+    private void noteCaptureLatency(long latencyMs) {
+        pciCaptureLatencyMs = (pciCaptureLatencyMs <= 0)
+                ? latencyMs
+                : 0.7 * pciCaptureLatencyMs + 0.3 * latencyMs;
+        recomputeEffectivePciInterval();
+    }
+
+    private void recomputeEffectivePciInterval() {
+        if (pciCaptureLatencyMs <= 0) {
+            pciEffectiveIntervalMeters = pciIntervalMeters;
+            return;
+        }
+        float speedMps = currentSpeed / 3.6f;
+        float achievable = (float) (speedMps * (pciCaptureLatencyMs / 1000.0) * PCI_PACE_SAFETY);
+        pciEffectiveIntervalMeters = Math.max(pciIntervalMeters, achievable);
+    }
+
+    /** Spacing currently in force: the configured interval, or wider when the camera can't keep up. */
+    public float getEffectiveCaptureIntervalMeters() {
+        return pciMode ? pciEffectiveIntervalMeters : captureIntervalMeters;
+    }
+
+    /**
+     * Highest speed (km/h) at which the configured PCI interval is still attainable.
+     * Returns NaN before the first capture latency has been measured.
+     */
+    public float getSustainablePciSpeedKmh() {
+        if (pciCaptureLatencyMs <= 0) return Float.NaN;
+        return (float) (3.6 * pciIntervalMeters / (pciCaptureLatencyMs / 1000.0 * PCI_PACE_SAFETY));
+    }
+
+    /**
+     * Average the low-pass gravity vector over a short window at survey start to derive how
+     * the phone is mounted. Only valid while stationary - under way the accelerometer reports
+     * vehicle acceleration too, and there is no way to separate it from tilt. If the window
+     * elapses while moving we publish nothing rather than a wrong angle.
+     *
+     * <p>Android reports specific force, so at rest {@code g/|g|} is the device-frame "up"
+     * vector. The back camera looks along -Z, so downward tilt of the optical axis below
+     * horizontal is {@code asin(u_z)}: flat on its back gives +90 (aimed at the ground),
+     * upright in portrait gives 0 (aimed at the horizon).
+     */
+    private void sampleMountOrientation() {
+        if (System.currentTimeMillis() < mountPitchSampleUntilMs) {
+            if (currentSpeed >= 2.0f) {
+                // Moving - the reading is contaminated. Abandon rather than guess.
+                mountPitchSampleUntilMs = 0L;
+                Log.w(TAG, "Mount orientation skipped - vehicle moving at survey start");
+                return;
+            }
+            gravitySumX += gravityValues[0];
+            gravitySumY += gravityValues[1];
+            gravitySumZ += gravityValues[2];
+            gravitySampleCount++;
+            return;
+        }
+
+        mountPitchSampleUntilMs = 0L;   // one-shot, whatever the outcome
+        if (gravitySampleCount <= 20) {
+            Log.w(TAG, "Mount orientation skipped - only " + gravitySampleCount + " samples");
+            return;
+        }
+        double gx = gravitySumX / gravitySampleCount;
+        double gy = gravitySumY / gravitySampleCount;
+        double gz = gravitySumZ / gravitySampleCount;
+        double mag = Math.sqrt(gx * gx + gy * gy + gz * gz);
+        if (mag <= 1.0) {
+            Log.w(TAG, "Mount orientation skipped - implausible gravity magnitude " + mag);
+            return;
+        }
+        double uz = Math.max(-1.0, Math.min(1.0, gz / mag));
+        mountPitchDeg = (float) Math.toDegrees(Math.asin(uz));
+        mountRollDeg = (float) Math.toDegrees(Math.atan2(gx, Math.sqrt(gy * gy + gz * gz)));
+        mountPitchValid = true;
+        Log.i(TAG, String.format(Locale.US,
+                "Mount orientation: pitch=%.1f deg (down-positive), roll=%.1f deg, n=%d",
+                mountPitchDeg, mountRollDeg, gravitySampleCount));
+    }
+
+    /** Recorded when a distance trigger fired but a capture was already in flight. */
+    public void notePciSkippedTrigger() {
+        pciSkippedTriggers++;
+    }
+
+    public boolean isPciMode() { return pciMode; }
+    public float getPciIntervalMeters() { return pciIntervalMeters; }
+    public int getPciRecordsWritten() { return pciRecordsWritten; }
+    public int getPciSkippedTriggers() { return pciSkippedTriggers; }
+
+    /** Called once the camera has bound, so the still format reaches the survey metadata. */
+    public void setPciCameraInfo(@Nullable String imageResolution, int jpegQuality) {
+        this.pciImageResolution = imageResolution;
+        this.pciJpegQuality = jpegQuality;
+    }
+
+    /**
+     * True-north heading for the current fix, or NaN when unavailable.
+     *
+     * <p>GPS course-over-ground only: inside a vehicle the magnetometer sits in a steel shell
+     * next to speaker magnets and a frequently magnetic phone mount, so a fused compass adds
+     * an unverifiable error source. Below the speed gate no heading is claimed at all.
+     */
+    public float getHeadingDegrees() {
+        Location l = lastLocation;
+        if (l != null && l.hasBearing() && l.getSpeed() >= 2.0f) {   // getSpeed() is m/s
+            return (l.getBearing() % 360f + 360f) % 360f;
+        }
+        return Float.NaN;
+    }
+
+    /**
+     * Provenance for a heading value: {@code "gps"} or {@code "none"}. Takes the value rather
+     * than re-reading {@code lastLocation}, so the pair cannot disagree if a fix arrives
+     * between the two calls.
+     */
+    public static String headingSourceFor(float headingDeg) {
+        return Float.isNaN(headingDeg) ? "none" : "gps";
     }
 
     /**
@@ -749,6 +1117,61 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         if (detections.isEmpty()) return;
         for (Detection d : detections) {
             logDetection(d, imageReference);
+        }
+    }
+
+    // ==================== Sign inventory API ====================
+
+    /**
+     * Feed one analyzed frame into the sign tracker.
+     *
+     * <p>Called from the foreground service's detection executor on <b>every</b>
+     * analyzed frame, including frames with no detections - empty calls are what
+     * let sightings time out and close. This is deliberately independent of image
+     * capture: {@link #logDetection} only records signs that happen to coincide
+     * with a saved still, which misses every sign between capture points.
+     *
+     * @param detections detections from this frame (may be empty)
+     * @param latitude   vehicle latitude at frame time
+     * @param longitude  vehicle longitude at frame time
+     * @param nowMs      frame timestamp, epoch ms
+     */
+    public void trackDetections(@NonNull List<Detection> detections,
+                                double latitude, double longitude, long nowMs) {
+        if (!isRecording || isPaused) return;
+        SignTracker tracker = signTracker;
+        if (tracker == null) return;
+        tracker.update(detections, latitude, longitude, nowMs);
+    }
+
+    /**
+     * Close every open sighting. Called on pause and at survey stop so a sign in
+     * view at that moment is still recorded rather than dropped.
+     */
+    public void flushSignTracker() {
+        SignTracker tracker = signTracker;
+        if (tracker != null) {
+            tracker.flush();
+        }
+    }
+
+    /**
+     * Unique physical signs confirmed so far. Drives the HUD; {@code signs.json},
+     * rebuilt from {@code sign_sightings.jsonl} at finalize, is authoritative.
+     */
+    public int getUniqueSignCount() {
+        SignTracker tracker = signTracker;
+        return tracker != null ? tracker.getUniqueSignCount() : 0;
+    }
+
+    /** Persist a closed sighting. Runs on whichever thread closed it. */
+    private void onSignSightingClosed(@NonNull SignSighting sighting) {
+        SignSightingWriter writer = signSightingWriter;
+        if (writer == null) return;
+        try {
+            writer.writeSighting(sighting);
+        } catch (IOException e) {
+            Log.e(TAG, "Failed to stream sign sighting", e);
         }
     }
 
@@ -880,12 +1303,55 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             currentListener.onSurveyComplete(result);
         }
         
-        Log.d(TAG, "Survey stopped: " + currentSurveyName + 
+        Log.d(TAG, "Survey stopped: " + currentSurveyName +
               ", Duration: " + duration + "s, Distance: " + totalDistance + "km" +
-              ", Avg eIRI: " + avgIRI + ", Max eIRI: " + maxIRI + 
+              ", Avg eIRI: " + avgIRI + ", Max eIRI: " + maxIRI +
               ", IRI Readings: " + iriCount + ", Intervals: " + segCount);
-        
+
+        logSurveySummary(duration, locCount, segCount, iriCount, avgSpeed, avgIRI);
+        closeSurveyLogger();
+
         return result;
+    }
+
+    /**
+     * Closes the survey log with the numbers the survey actually produced, and names the reason
+     * when it produced nothing. An empty survey looks identical to a broken one in the database;
+     * this is the line that tells them apart.
+     */
+    private void logSurveySummary(long duration, int locCount, int segCount, int iriCount,
+                                  float avgSpeed, float avgIRI) {
+        if (surveyLogger == null) {
+            return;
+        }
+        surveyLogger.log("SURVEY STOP  duration=%ds  distance=%.3fkm  avgSpeed=%.1fkm/h",
+                duration, totalDistance, avgSpeed);
+        surveyLogger.log("  gpsPoints=%d  intervals=%d  iriReadings=%d  dataPoints=%d  images=%d",
+                locCount, segCount, iriCount, dataPoints, imagesCaptured);
+        surveyLogger.log("  avgIRI=%.3f  maxIRI=%.3f  pausedFor=%.0fs",
+                avgIRI, maxIRI, totalPausedTime / 1000.0);
+
+        if (!firstFixLogged) {
+            surveyLogger.log("  DIAGNOSIS no GPS fix was ever received. Distance, intervals and "
+                    + "IRI are all zero for that reason, not because recording failed. Check "
+                    + "location permission, that location services are on, and whether the "
+                    + "phone had sky view.");
+        } else if (locCount == 0) {
+            surveyLogger.log("  DIAGNOSIS a fix arrived but no point was stored -- the survey "
+                    + "was paused for its whole duration.");
+        } else if (segCount == 0) {
+            surveyLogger.log("  DIAGNOSIS %d GPS points but no interval closed: the vehicle "
+                    + "never covered the %.0fm interval distance.", locCount, iriIntervalMeters);
+        }
+        surveyLogger.log("========================================");
+    }
+
+    /** Flushes and releases the survey log. Safe to call when no log is open. */
+    private void closeSurveyLogger() {
+        if (surveyLogger != null) {
+            surveyLogger.close();
+            surveyLogger = null;
+        }
     }
     
     /**
@@ -950,8 +1416,14 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         iriWindowDistanceM = 0f;
         resetIriWindowState();
         savePartialIntervalIfNeeded();
+        // Close signs still in view: the vehicle has stopped, so nothing more will
+        // be added to them and a resume should start fresh sightings.
+        flushSignTracker();
 
         Log.d(TAG, auto ? "Survey auto-paused" : "Survey paused");
+        if (surveyLogger != null) {
+            surveyLogger.log("PAUSE (%s) at %.3fkm", auto ? "auto" : "manual", totalDistance);
+        }
         notifyPauseStateChanged();
     }
 
@@ -975,6 +1447,10 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         stationarySinceTimestamp = 0;
 
         Log.d(TAG, fromAuto ? "Survey auto-resumed" : "Survey resumed");
+        if (surveyLogger != null) {
+            surveyLogger.log("RESUME (%s) after %.0fs paused in total",
+                    fromAuto ? "auto" : "manual", totalPausedTime / 1000.0);
+        }
         notifyPauseStateChanged();
     }
 
@@ -1381,7 +1857,11 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         gravityValues[0] = alpha * gravityValues[0] + (1 - alpha) * calibratedValues[0];
         gravityValues[1] = alpha * gravityValues[1] + (1 - alpha) * calibratedValues[1];
         gravityValues[2] = alpha * gravityValues[2] + (1 - alpha) * calibratedValues[2];
-        
+
+        if (mountPitchSampleUntilMs > 0) {
+            sampleMountOrientation();
+        }
+
         // Calculate linear acceleration
         linearAcceleration[0] = calibratedValues[0] - gravityValues[0];
         linearAcceleration[1] = calibratedValues[1] - gravityValues[1];
@@ -1499,7 +1979,24 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         currentLatitude = location.getLatitude();
         currentLongitude = location.getLongitude();
         currentAccuracy = location.getAccuracy();
-        
+
+        // How long the phone took to see a satellite is the first thing worth knowing about a
+        // survey that came back empty, so it is logged once, with the wait that preceded it.
+        if (isRecording && !firstFixLogged) {
+            firstFixLogged = true;
+            if (surveyLogger != null) {
+                surveyLogger.log("  first GPS fix after %.1fs  accuracy=%.0fm  at %.6f,%.6f",
+                        (System.currentTimeMillis() - startTime) / 1000.0,
+                        currentAccuracy, currentLatitude, currentLongitude);
+                if (currentAccuracy >= GPS_ACCURACY_THRESHOLD) {
+                    surveyLogger.log("  WARNING accuracy is worse than the %.0fm capture "
+                            + "threshold -- no images will be taken until it improves",
+                            (float) GPS_ACCURACY_THRESHOLD);
+                }
+            }
+        }
+
+
         // Speed calculation
         if (location.hasSpeed()) {
             currentSpeed = location.getSpeed() * 3.6f; // Convert m/s to km/h
@@ -1613,8 +2110,27 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             // First accurate GPS fix - trigger first image capture at road start
             triggerImageCapture(location);
             Log.d(TAG, "Initial image capture triggered (GPS accuracy good)");
+            return;
         }
-        // Periodic captures now handled by processChainageTick()
+        
+        float distanceSinceLastCapture = lastCaptureLocation.distanceTo(location);
+        // In PCI mode this is the adaptive interval, which widens when the shutter cannot
+        // keep up at the current speed. Outside PCI mode it is the plain configured value.
+        if (pciMode) {
+            recomputeEffectivePciInterval();
+        }
+        float threshold = pciMode ? pciEffectiveIntervalMeters : captureIntervalMeters;
+
+        if (distanceSinceLastCapture >= threshold) {
+            // Distance threshold met - trigger image capture
+            // Note: lastCaptureLocation will be updated via confirmImageCaptureSuccess()
+            // when the fragment confirms the image was actually saved
+            triggerImageCapture(location);
+            Log.d(TAG, String.format(Locale.US,
+                "Image capture triggered at %.2fm distance (interval: %.1fm)",
+                distanceSinceLastCapture, threshold));
+        }
+        // Periodic captures now handled by processChainageTick() outside PCI mode
     }
 
     private void recordIntervalSegment(Location endLocation, float distanceMeters) {
@@ -1693,15 +2209,29 @@ public class SurveyManager implements SensorEventListener, LocationListener {
                 intervalWriter.writeInterval(segment);
             } catch (IOException e) {
                 Log.e(TAG, "Failed to stream interval to disk", e);
+                if (surveyLogger != null) {
+                    surveyLogger.logError("interval #" + (intervalSegments.size() + 1)
+                            + " could not be written to intervals.jsonl", e);
+                }
             }
+        } else if (surveyLogger != null) {
+            surveyLogger.log("WARNING interval #%d recorded with no writer open -- "
+                    + "it exists in memory only", intervalSegments.size() + 1);
         }
         
         // Also keep in memory for backwards compatibility with SurveyResult
         // Note: For very long surveys, consider removing this to save memory
         intervalSegments.add(segment);
         
-        Log.d(TAG, String.format("Interval segment #%d recorded: %.2fm, avgIRI=%.2f, maxIRI=%.2f", 
+        Log.d(TAG, String.format("Interval segment #%d recorded: %.2fm, avgIRI=%.2f, maxIRI=%.2f",
             intervalSegments.size(), distanceMeters, avgIRI, maxIRIVal));
+
+        if (surveyLogger != null) {
+            surveyLogger.log("interval #%d  %.1fm  avgSpeed=%.1fkm/h  avgIRI=%.2f  maxIRI=%.2f  "
+                            + "totalDistance=%.3fkm",
+                    intervalSegments.size(), distanceMeters, avgSpeed, avgIRI, maxIRIVal,
+                    totalDistance);
+        }
 
         // Reset buffers for next interval
         intervalStartLocation = endLocation;
@@ -1762,6 +2292,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         SurveySessionWriter.SessionSnapshot snapshot = new SurveySessionWriter.SessionSnapshot();
         snapshot.surveyId = currentSurveyId;
         snapshot.surveyName = currentSurveyName;
+        snapshot.surveyNumber = currentSurveyNumber;
         snapshot.startTimeMs = startTime;
         snapshot.iriIntervalMeters = iriIntervalMeters;
         snapshot.captureIntervalMeters = iriIntervalMeters;
@@ -1784,6 +2315,21 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         snapshot.imagesCaptured = imagesCaptured;
         snapshot.lastLatitude = currentLatitude;
         snapshot.lastLongitude = currentLongitude;
+        // PCI fields. pciRecordsWritten is tracked here rather than read off pciWriter so the
+        // snapshot stays valid after the writer has been closed (markInterrupted runs first,
+        // but stopSurvey ordering should not be load-bearing).
+        snapshot.pciMode = pciMode;
+        if (pciMode) {
+            snapshot.pciCaptureIntervalMeters = pciIntervalMeters;
+            snapshot.pciRecordsWritten = pciRecordsWritten;
+            snapshot.pciSkippedTriggers = pciSkippedTriggers;
+            snapshot.mountHeightM = pciMountHeightM;
+            snapshot.mountPitchValid = mountPitchValid;
+            snapshot.mountPitchDeg = mountPitchDeg;
+            snapshot.mountRollDeg = mountRollDeg;
+            snapshot.imageResolution = pciImageResolution;
+            snapshot.jpegQuality = pciJpegQuality;
+        }
         return snapshot;
     }
 
@@ -1863,6 +2409,36 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             detectionWriter.close();
             detectionWriter = null;
         }
+        // Flush before closing, or a sign still in view at survey stop is lost.
+        if (signTracker != null) {
+            signTracker.flush();
+            signTracker.setSightingListener(null);
+            signTracker = null;
+        }
+        if (signSightingWriter != null) {
+            Log.d(TAG, "Sign sighting writer closed: "
+                    + signSightingWriter.getSightingsWritten() + " sightings");
+            signSightingWriter.close();
+            signSightingWriter = null;
+        }
+        // Drain queued PCI records before closing the writer, or the tail of the survey is lost.
+        if (pciExecutor != null) {
+            pciExecutor.shutdown();
+            try {
+                if (!pciExecutor.awaitTermination(3, TimeUnit.SECONDS)) {
+                    Log.w(TAG, "PCI writer queue did not drain in 3s");
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            pciExecutor = null;
+        }
+        if (pciWriter != null) {
+            Log.d(TAG, "PCI stream writer closed: "
+                    + pciWriter.getRecordsWritten() + " records");
+            pciWriter.close();
+            pciWriter = null;
+        }
         sessionWriter = null;
         currentSurveyDir = null;
     }
@@ -1894,3 +2470,4 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         Log.d(TAG, "Location provider disabled: " + provider);
     }
 }
+

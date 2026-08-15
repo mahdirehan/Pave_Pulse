@@ -84,35 +84,26 @@
             android:theme="@style/Theme.VIANOVAANDROID.NoActionBar"
             android:label="Paveagent" />
 
-        <activity 
-            android:name=".SurveyHistoryActivity"
-            android:exported="false"
-            android:parentActivityName=".MainActivity">
-            <meta-data
-                android:name="android.support.PARENT_ACTIVITY"
-                android:value=".MainActivity" />
-        </activity>
+        <!-- SurveyHistoryActivity and SettingsActivity are gone: both are now tabs
+             hosted by MainActivity. -->
 
-        <activity
-            android:name=".SettingsActivity"
-            android:label="Settings"
-            android:parentActivityName=".MainActivity" />
-
+        <!-- Both re-parented to MainActivity: their former parents were the Settings and
+             History Activities, which are now tabs inside MainActivity. -->
         <activity
             android:name=".ErrorLogActivity"
             android:label="@string/error_log_title"
             android:exported="false"
-            android:parentActivityName=".SettingsActivity" />
+            android:parentActivityName=".MainActivity" />
 
         <activity
             android:name=".CalibrationActivity"
             android:label="Calibration"
-            android:parentActivityName=".SettingsActivity" />
+            android:parentActivityName=".MainActivity" />
 
         <activity
             android:name=".SurveyDetailActivity"
             android:label="Survey Details"
-            android:parentActivityName=".SurveyHistoryActivity" />
+            android:parentActivityName=".MainActivity" />
 
         <!-- Foreground service that owns the CameraX session and video Recording for the
              duration of an active survey. Foreground-service type is required on Android 14+. -->
