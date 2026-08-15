@@ -85,7 +85,7 @@ public class SurveySessionWriter {
             s.surveyName = json.optString("surveyName", "Survey");
             s.status = json.optString("status", STATUS_RECORDING);
             s.iriIntervalMeters = (float) json.optDouble("iriIntervalMeters", 10);
-            s.captureIntervalMeters = (float) json.optDouble("captureIntervalMeters", 5);
+            s.captureIntervalMeters = s.iriIntervalMeters;
             s.distanceKm = json.optDouble("distanceKm", 0);
             s.durationSec = json.optLong("durationSec", 0);
             s.avgIRI = (float) json.optDouble("avgIRI", 0);
@@ -122,7 +122,7 @@ public class SurveySessionWriter {
         json.put("surveyId", s.surveyId);
         json.put("surveyName", s.surveyName);
         json.put("iriIntervalMeters", s.iriIntervalMeters);
-        json.put("captureIntervalMeters", s.captureIntervalMeters);
+        json.put("captureIntervalMeters", s.iriIntervalMeters);
         json.put("distanceKm", s.distanceKm);
         json.put("durationSec", s.durationSec);
         json.put("avgIRI", s.avgIRI);

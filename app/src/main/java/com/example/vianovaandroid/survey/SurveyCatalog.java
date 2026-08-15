@@ -8,6 +8,7 @@ import androidx.annotation.Nullable;
 
 import com.example.vianovaandroid.data.Survey;
 import com.example.vianovaandroid.data.SurveyData;
+import com.example.vianovaandroid.upload.SurveyUploadStages;
 import com.example.vianovaandroid.data.SurveyDatabase;
 
 import org.json.JSONObject;
@@ -98,6 +99,59 @@ public final class SurveyCatalog {
         return new Stats(surveys.size(), uploaded);
     }
 
+    @NonNull
+    public static SurveyUploadStages loadUploadStages(@NonNull Context context,
+                                                      @NonNull String surveyId) {
+        SurveyUploadStages stages = new SurveyUploadStages();
+        File summaryFile = new File(surveyDir(context, surveyId), "summary.json");
+        if (summaryFile.exists()) {
+            try {
+                SurveyUploadStages.applyFromJson(readJsonFile(summaryFile), stages);
+            } catch (Exception e) {
+                Log.w(TAG, "Could not load upload stages from summary.json", e);
+            }
+        }
+        return stages;
+    }
+
+    public static void persistUploadStages(@NonNull Context context,
+                                           @NonNull String surveyId,
+                                           @NonNull SurveyUploadStages stages) {
+        File surveyDir = surveyDir(context, surveyId);
+        JSONObject patch = stages.toJson();
+        if (stages.isFullyComplete()) {
+            try {
+                patch.put("uploadStatus", SurveyData.UPLOAD_STATUS_UPLOADED);
+            } catch (Exception ignored) {
+                // best effort
+            }
+        } else if (stages.surveyUploaded) {
+            try {
+                patch.put("uploadStatus", SurveyData.UPLOAD_STATUS_PARTIAL);
+            } catch (Exception ignored) {
+                // best effort
+            }
+        }
+        mergeUploadPatch(new File(surveyDir, "summary.json"), patch);
+        mergeUploadPatch(new File(surveyDir, "metadata.json"), patch);
+    }
+
+    private static void mergeUploadPatch(@NonNull File jsonFile, @NonNull JSONObject patch) {
+        if (!jsonFile.exists()) {
+            return;
+        }
+        try {
+            JSONObject json = readJsonFile(jsonFile);
+            for (java.util.Iterator<String> keys = patch.keys(); keys.hasNext(); ) {
+                String key = keys.next();
+                json.put(key, patch.get(key));
+            }
+            writeJsonFileAtomic(jsonFile, json, 2);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to persist upload stages to " + jsonFile.getName(), e);
+        }
+    }
+
     public static void markUploaded(@NonNull Context context,
                                     @NonNull String surveyId,
                                     int supabaseSurveyId) throws Exception {
@@ -163,6 +217,9 @@ public final class SurveyCatalog {
             }
             if (summary.has("recoveryStatus")) {
                 survey.setRecoveryStatus(summary.getString("recoveryStatus"));
+            }
+            if (summary.has("errorCount")) {
+                survey.setErrorCount(summary.getInt("errorCount"));
             }
             applyUploadFields(summary, survey);
 
@@ -252,12 +309,21 @@ public final class SurveyCatalog {
     }
 
     private static void applyUploadFields(@NonNull JSONObject json, @NonNull SurveyData survey) {
+        SurveyUploadStages stages = new SurveyUploadStages();
+        SurveyUploadStages.applyFromJson(json, stages);
         String status = json.optString("uploadStatus", SurveyData.UPLOAD_STATUS_PENDING);
+        if (stages.isFullyComplete()) {
+            status = SurveyData.UPLOAD_STATUS_UPLOADED;
+        } else if (stages.surveyUploaded) {
+            status = SurveyData.UPLOAD_STATUS_PARTIAL;
+        }
         survey.setUploadStatus(status);
         if (json.has("uploadedAt") && !json.isNull("uploadedAt")) {
             survey.setUploadedAt(json.optString("uploadedAt", null));
         }
-        if (json.has("supabaseSurveyId") && !json.isNull("supabaseSurveyId")) {
+        if (stages.supabaseSurveyId != null) {
+            survey.setSupabaseSurveyId(stages.supabaseSurveyId);
+        } else if (json.has("supabaseSurveyId") && !json.isNull("supabaseSurveyId")) {
             survey.setSupabaseSurveyId(json.optInt("supabaseSurveyId"));
         }
     }
@@ -269,6 +335,10 @@ public final class SurveyCatalog {
         json.put("uploadStatus", SurveyData.UPLOAD_STATUS_UPLOADED);
         json.put("uploadedAt", uploadedAt);
         json.put("supabaseSurveyId", supabaseSurveyId);
+        json.put("surveyUploaded", true);
+        json.put("imagesUploaded", true);
+        json.put("videoUploaded", true);
+        json.put("sensorUploaded", true);
         writeJsonFileAtomic(jsonFile, json, 2);
     }
 

@@ -14,6 +14,7 @@ import com.example.vianovaandroid.data.Survey;
 import com.example.vianovaandroid.data.SurveyData;
 import com.example.vianovaandroid.data.SurveyDatabase;
 import com.example.vianovaandroid.detection.DetectionMetadata;
+import com.example.vianovaandroid.telemetry.AppErrorLogger;
 import com.example.vianovaandroid.worker.VideoOverlayWorker;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -69,11 +70,11 @@ public final class SurveyPersistence {
         JSONObject metadata = buildMetadataFromResult(context, result, isoFormat, startTimeMs, endTime, mode);
         writeJsonFile(new File(surveyDir, "metadata.json"), metadata, 4);
 
-        JSONObject summary = buildSummaryFromResult(result, isoFormat, startTimeMs, endTime, mode);
+        JSONObject summary = buildSummaryFromResult(context, result, isoFormat, startTimeMs, endTime, mode);
         writeJsonFile(new File(surveyDir, "summary.json"), summary, 2);
 
         consolidateDetectionsJsonl(surveyDir, null);
-        generateKmlFromResult(result, surveyDir);
+        generateKmlFromResult(context, result, surveyDir);
         markSessionStatus(surveyDir, SurveySessionWriter.STATUS_COMPLETED, mode);
 
         if (result.hasVideo()) {
@@ -125,6 +126,7 @@ public final class SurveyPersistence {
             metadata.put("maxIRI", session.maxIRI);
             metadata.put("iriWindowMode", "distance");
             metadata.put("iriIntervalMeters", session.iriIntervalMeters);
+            metadata.put("surveyIntervalMeters", session.iriIntervalMeters);
             metadata.put("recoveryStatus", RECOVERY_STATUS_RECOVERED);
             metadata.put("recoveredAt", isoFormat.format(new Date(endTimeMs)));
             metadata.put("uploadStatus", SurveyData.UPLOAD_STATUS_PENDING);
@@ -148,6 +150,9 @@ public final class SurveyPersistence {
                 metadata.put("iriReadingsFile", IriStreamWriter.FILE_NAME);
                 metadata.put("iriReadingCount", iriCount);
             }
+            if (new File(surveyDir, IriSamplesStreamWriter.FILE_NAME).exists()) {
+                metadata.put("iriSamplesFile", IriSamplesStreamWriter.FILE_NAME);
+            }
 
             attachVideoMetadataIfPresent(surveyDir, metadata);
             writeJsonFile(new File(surveyDir, "metadata.json"), metadata, 2);
@@ -169,6 +174,7 @@ public final class SurveyPersistence {
             summary.put("recoveryStatus", RECOVERY_STATUS_RECOVERED);
             summary.put("recoveredAt", isoFormat.format(new Date(endTimeMs)));
             summary.put("uploadStatus", SurveyData.UPLOAD_STATUS_PENDING);
+            summary.put("errorCount", AppErrorLogger.countSurveyErrors(context, session.surveyId));
             writeJsonFile(new File(surveyDir, "summary.json"), summary, 2);
 
             Survey survey = new Survey();
@@ -186,7 +192,7 @@ public final class SurveyPersistence {
             }
 
             consolidateDetectionsJsonl(surveyDir, null);
-            generateKmlFromGpsJsonl(surveyDir, session.surveyId, session.surveyName);
+            generateKmlFromGpsJsonl(context, surveyDir, session.surveyId, session.surveyName);
             markSessionStatus(surveyDir, SurveySessionWriter.STATUS_COMPLETED, SaveMode.RECOVERED);
 
             if (metadata.optBoolean("hasVideo", false)
@@ -198,6 +204,7 @@ public final class SurveyPersistence {
             return true;
         } catch (Exception e) {
             Log.e(TAG, "finalizeFromDisk failed for " + surveyDir.getName(), e);
+            AppErrorLogger.recordError(context, e, TAG);
             return false;
         }
     }
@@ -244,6 +251,7 @@ public final class SurveyPersistence {
         metadata.put("maxIRI", result.maxIRI);
         metadata.put("iriWindowMode", "distance");
         metadata.put("iriIntervalMeters", result.iriIntervalMeters);
+        metadata.put("surveyIntervalMeters", result.iriIntervalMeters);
 
         if (result.hasVideo()) {
             metadata.put("videoPath", result.videoFilePath);
@@ -258,6 +266,9 @@ public final class SurveyPersistence {
         }
         if (new File(surveyDir(context, result.surveyId), IriStreamWriter.FILE_NAME).exists()) {
             metadata.put("iriReadingsFile", IriStreamWriter.FILE_NAME);
+        }
+        if (new File(surveyDir(context, result.surveyId), IriSamplesStreamWriter.FILE_NAME).exists()) {
+            metadata.put("iriSamplesFile", IriSamplesStreamWriter.FILE_NAME);
         }
 
         JSONArray intervalsArray = new JSONArray();
@@ -277,6 +288,10 @@ public final class SurveyPersistence {
             iriObj.put("distanceKm", reading.distanceKm);
             iriObj.put("windowDistanceMeters", reading.windowDistanceMeters);
             iriObj.put("speedKmh", reading.speedKmh);
+            iriObj.put("valid", reading.valid);
+            if (reading.flagReason != null) {
+                iriObj.put("flagReason", reading.flagReason);
+            }
             iriReadingsArr.put(iriObj);
         }
         metadata.put("iriReadings", iriReadingsArr);
@@ -290,7 +305,8 @@ public final class SurveyPersistence {
     }
 
     @NonNull
-    private static JSONObject buildSummaryFromResult(@NonNull SurveyManager.SurveyResult result,
+    private static JSONObject buildSummaryFromResult(@NonNull Context context,
+                                                     @NonNull SurveyManager.SurveyResult result,
                                                      @NonNull SimpleDateFormat isoFormat,
                                                      long startTimeMs,
                                                      @NonNull Date endTime,
@@ -318,6 +334,7 @@ public final class SurveyPersistence {
             summary.put("recoveredAt", isoFormat.format(endTime));
         }
         summary.put("uploadStatus", SurveyData.UPLOAD_STATUS_PENDING);
+        summary.put("errorCount", AppErrorLogger.countSurveyErrors(context, result.surveyId));
         return summary;
     }
 
@@ -410,12 +427,13 @@ public final class SurveyPersistence {
         }
     }
 
-    private static void generateKmlFromResult(@NonNull SurveyManager.SurveyResult result,
+    private static void generateKmlFromResult(@NonNull Context context,
+                                              @NonNull SurveyManager.SurveyResult result,
                                               @NonNull File surveyDir) {
         if (result.locationPoints.isEmpty()) {
             File gpsFile = GpsStreamWriter.outputFile(surveyDir);
             if (gpsFile.exists()) {
-                generateKmlFromGpsJsonl(surveyDir, result.surveyId, result.surveyName);
+                generateKmlFromGpsJsonl(context, surveyDir, result.surveyId, result.surveyName);
             }
             return;
         }
@@ -441,10 +459,12 @@ public final class SurveyPersistence {
             writeTextFile(new File(surveyDir, result.surveyId + ".kml"), kml.toString());
         } catch (Exception e) {
             Log.e(TAG, "generateKmlFromResult failed", e);
+            AppErrorLogger.recordError(context, e, TAG);
         }
     }
 
-    public static void generateKmlFromGpsJsonl(@NonNull File surveyDir,
+    public static void generateKmlFromGpsJsonl(@NonNull Context context,
+                                               @NonNull File surveyDir,
                                                @NonNull String surveyId,
                                                @NonNull String surveyName) {
         File gpsFile = GpsStreamWriter.outputFile(surveyDir);
@@ -476,6 +496,7 @@ public final class SurveyPersistence {
             writeTextFile(new File(surveyDir, surveyId + ".kml"), kml.toString());
         } catch (Exception e) {
             Log.e(TAG, "generateKmlFromGpsJsonl failed", e);
+            AppErrorLogger.recordError(context, e, TAG);
         }
     }
 

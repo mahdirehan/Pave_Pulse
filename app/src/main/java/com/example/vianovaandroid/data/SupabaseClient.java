@@ -1,6 +1,8 @@
 package com.example.vianovaandroid.data;
 
 import com.example.vianovaandroid.survey.SurveyJsonlMerger;
+import com.example.vianovaandroid.telemetry.AppErrorLogger;
+import com.example.vianovaandroid.upload.SurveyUploadOrchestrator;
 
 import android.content.Context;
 import android.os.Looper;
@@ -78,6 +80,10 @@ public class SupabaseClient {
         return instance;
     }
 
+    private void telemetryError(@NonNull Throwable e) {
+        AppErrorLogger.recordError(context.getApplicationContext(), e, TAG);
+    }
+
     @NonNull
     private JSONObject loadExpandedMetadata(@NonNull String surveyId) {
         try {
@@ -93,6 +99,7 @@ public class SupabaseClient {
             return expanded;
         } catch (Exception e) {
             Log.e(TAG, "Error reading metadata.json", e);
+            telemetryError(e);
             return new JSONObject();
         }
     }
@@ -131,185 +138,69 @@ public class SupabaseClient {
     }
 
     public void uploadSurveyData(SurveyData surveyData, SupabaseCallback callback) {
-        // Since login is temporarily disabled, use the non-auth version
-        uploadSurveyDataWithoutAuth(surveyData, callback);
+        SurveyUploadOrchestrator orchestrator = new SurveyUploadOrchestrator(context);
+        orchestrator.uploadAll(surveyData, new SurveyUploadOrchestrator.Callback() {
+            @Override
+            public void onStageComplete(@NonNull String stage) {
+                Log.d(TAG, "Upload stage complete: " + stage);
+            }
+
+            @Override
+            public void onComplete(@NonNull com.example.vianovaandroid.upload.SurveyUploadStages stages,
+                                   @NonNull JSONObject surveyRecord) {
+                mainHandler.post(() -> callback.onSuccess(surveyRecord));
+            }
+
+            @Override
+            public void onError(@NonNull String stage, @NonNull String message) {
+                mainHandler.post(() -> callback.onError(stage + ": " + message));
+            }
+        });
     }
 
-    public void uploadSurveyDataWithoutAuth(SurveyData surveyData, SupabaseCallback callback) {
+    /**
+     * Upsert survey row by client_survey_id (idempotent retry).
+     */
+    public void upsertSurveyRow(SurveyData surveyData, SupabaseCallback callback) {
         try {
-            SimpleDateFormat isoFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
-            isoFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
-
-            JSONObject jsonData = new JSONObject();
-            
-            // Basic survey information mapped to DB columns
-            jsonData.put("client_survey_id", surveyData.getSurveyId());
-            jsonData.put("survey_name", surveyData.getSurveyName());
-            
-            // Ensure we have a valid date
-            String dateStr;
-            if (surveyData.getStartTime() != null && surveyData.getStartTime().getTime() > 0) {
-                dateStr = isoFormat.format(surveyData.getStartTime());
-            } else {
-                dateStr = isoFormat.format(new Date()); // Use current time if no valid date
-            }
-            jsonData.put("survey_date", dateStr);
-            
-            // Log the date being sent
-            Log.d(TAG, "Uploading with date: " + dateStr);
-
-            // Survey metrics
-            jsonData.put("average_speed", surveyData.getAverageSpeed());
-            jsonData.put("max_speed", surveyData.getAverageSpeed() * 1.5);
-            jsonData.put("distance_km", surveyData.getTotalDistance());
-            
-            // Populate sensor_data for fields not in main columns
-            JSONObject sensorData = new JSONObject();
-            sensorData.put("average_horizontal_acceleration", surveyData.getAverageHorizontalAcceleration());
-            sensorData.put("average_vertical_acceleration", surveyData.getAverageVerticalAcceleration());
-            sensorData.put("max_horizontal_acceleration", surveyData.getAverageHorizontalAcceleration() * 1.5);
-            sensorData.put("max_vertical_acceleration", surveyData.getAverageVerticalAcceleration() * 1.5);
-            jsonData.put("sensor_data", sensorData);
-            
-            // Explicitly set meta_data field with required structure
-            JSONObject metaData = new JSONObject();
-            
-            // Images (placeholder for now, needs real image logic if available in SurveyData)
-            JSONArray imagesArray = new JSONArray();
-            // TODO: If SurveyData has images, iterate and add them here.
-            // Example placeholder structure based on requirements:
-            // JSONObject imageObj = new JSONObject();
-            // JSONObject gpsObj = new JSONObject();
-            // gpsObj.put("lat", 0); gpsObj.put("lon", 0);
-            // imageObj.put("gps", gpsObj);
-            // imageObj.put("url", "http://placeholder");
-            // imageObj.put("filename", "placeholder.jpg");
-            // imagesArray.put(imageObj);
-            metaData.put("images", imagesArray);
-            
-            metaData.put("source", "mobile_app");
-            
-            // Device ID (using a persistent ID if available, or a generated one)
-            // Ideally should come from a DeviceUtils helper or similar
-            String deviceId = android.provider.Settings.Secure.getString(
-                context.getContentResolver(), 
-                android.provider.Settings.Secure.ANDROID_ID
-            );
-            metaData.put("device_id", deviceId != null ? deviceId : "unknown_device");
-            
-            // Intervals (placeholder array as requested)
-            JSONArray intervalsArray = new JSONArray();
-            // Add 10 empty objects as per example request, or actual intervals if we have them parsed in SurveyData
-            // Since SurveyData might not have detailed interval objects preserved in this flattened class, we start with empty placeholders or basic info
-            // The user request shows empty objects, likely meaning "populate if you have it, else list structure"
-            // We'll add what we have or empty ones.
-            // Let's try to match the "10 empty objects" requirement from the prompt's example if no real data, 
-            // but better to put real data if we can? The prompt says "Below is a sample format, follow the same format please".
-            // It lists 10 empty objects. We'll initialize it as an empty array and let backend/logic fill if needed, 
-            // OR if the user specifically wants 10 empty objects we can do that. 
-            // Assuming "intervals" key must exist. We'll populate it with empty array for now as we don't have interval objects in SurveyData class explicitly (it's flattened).
-            metaData.put("intervals", intervalsArray);
-            
-            metaData.put("surveyor_id", "e2e_tester"); // Fixed value as per request example
-            
-            jsonData.put("meta_data", metaData);
-
-            // ---------------------------------------------------------
-            // Push the entire metadata.json file "as it is" to json_metadata
-            // ---------------------------------------------------------
-            try {
-                jsonData.put("json_metadata", loadExpandedMetadata(surveyData.getSurveyId()));
-            } catch (Exception e) {
-                Log.e(TAG, "Error reading metadata.json", e);
-                jsonData.put("json_metadata", new JSONObject());
-            }
-            
-            // Location data
-            jsonData.put("start_latitude", surveyData.getStartLatitude());
-            jsonData.put("start_longitude", surveyData.getStartLongitude());
-            jsonData.put("end_latitude", surveyData.getEndLatitude());
-            jsonData.put("end_longitude", surveyData.getEndLongitude());
-
-            // Convert arrays to JSONB format
-            JSONArray gpsPathArray = new JSONArray();
-            for (GpsPoint point : surveyData.getGpsPath()) {
-                JSONObject pointObj = new JSONObject();
-                pointObj.put("lat", point.getLatitude());
-                pointObj.put("lng", point.getLongitude());
-                pointObj.put("alt", point.getAltitude());
-                pointObj.put("timestamp", isoFormat.format(new Date(point.getTimestamp())));
-                gpsPathArray.put(pointObj);
-            }
-            jsonData.put("gps_path", gpsPathArray);
-
-            // Convert other arrays
-            jsonData.put("speeds", new JSONArray(surveyData.getSpeeds()));
-            jsonData.put("vertical_accelerations", new JSONArray(surveyData.getVerticalAccelerations()));
-            jsonData.put("horizontal_accelerations", new JSONArray(surveyData.getHorizontalAccelerations()));
-
-            // Log the complete JSON for debugging
-            Log.d(TAG, "Complete upload JSON: " + jsonData.toString(2));
-
+            JSONObject jsonData = buildSurveyUploadJson(surveyData);
             Request request = new Request.Builder()
-                .url(SUPABASE_URL + "/rest/v1/survey")
+                .url(SUPABASE_URL + "/rest/v1/survey?on_conflict=client_survey_id")
                 .post(RequestBody.create(
                     MediaType.parse("application/json; charset=utf-8"),
                     jsonData.toString()))
                 .addHeader("apikey", SUPABASE_KEY)
+                .addHeader("Authorization", "Bearer " + getAccessTokenOrAnon())
                 .addHeader("Content-Type", "application/json")
-                .addHeader("Prefer", "return=representation")
+                .addHeader("Prefer", "resolution=merge-duplicates,return=representation")
                 .build();
 
             client.newCall(request).enqueue(new Callback() {
                 @Override
                 public void onFailure(@NonNull Call call, @NonNull IOException e) {
-                    Log.e(TAG, "Upload failed", e);
-                    mainHandler.post(() -> callback.onError("Upload failed: " + e.getMessage()));
+                    Log.e(TAG, "Survey upsert failed", e);
+                    telemetryError(e);
+                    mainHandler.post(() -> callback.onError("Survey upsert failed: " + e.getMessage()));
                 }
 
                 @Override
                 public void onResponse(@NonNull Call call, @NonNull Response response) {
                     try {
                         final String responseBody = response.body() != null ? response.body().string() : "";
-                        Log.d(TAG, "Upload Response Code: " + response.code());
-                        Log.d(TAG, "Upload Response Body: " + responseBody);
-
                         if (response.isSuccessful()) {
-                            // Parse response to get ID and trigger image upload
-                            try {
-                                JSONArray responseArray = new JSONArray(responseBody);
-                                if (responseArray.length() > 0) {
-                                    JSONObject surveyRecord = responseArray.getJSONObject(0);
-                                    int surveyDbId = surveyRecord.getInt("id");
-                                    
-                                    // Trigger image upload
-                                    File imagesDir = new File(context.getExternalFilesDir(null), "surveys/" + surveyData.getSurveyId() + "/images");
-                                    uploadSurveyImages(surveyData.getSurveyId(), surveyDbId, imagesDir, new SupabaseCallback() {
-                                        @Override
-                                        public void onSuccess(JSONObject result) {
-                                            mainHandler.post(() -> callback.onSuccess(surveyRecord));
-                                        }
-                                        
-                                        @Override
-                                        public void onError(String message) {
-                                            Log.e(TAG, "Image upload failed: " + message);
-                                            // Return success for survey upload even if images fail, but log it
-                                            mainHandler.post(() -> callback.onSuccess(surveyRecord));
-                                        }
-                                    });
-                                } else {
-                                    mainHandler.post(() -> callback.onSuccess(null));
-                                }
-                            } catch (JSONException e) {
-                                Log.e(TAG, "Error parsing survey response", e);
-                                mainHandler.post(() -> callback.onSuccess(null));
+                            JSONArray responseArray = new JSONArray(responseBody);
+                            if (responseArray.length() > 0) {
+                                JSONObject surveyRecord = responseArray.getJSONObject(0);
+                                mainHandler.post(() -> callback.onSuccess(surveyRecord));
+                            } else {
+                                mainHandler.post(() -> callback.onError("Empty survey upsert response"));
                             }
                         } else {
-                            mainHandler.post(() -> callback.onError("Upload failed: " + responseBody));
+                            mainHandler.post(() -> callback.onError("Survey upsert failed: " + responseBody));
                         }
                     } catch (Exception e) {
-                        Log.e(TAG, "Error processing upload response", e);
-                        mainHandler.post(() -> callback.onError("Error processing upload response: " + e.getMessage()));
+                        telemetryError(e);
+                        mainHandler.post(() -> callback.onError("Error processing survey upsert: " + e.getMessage()));
                     } finally {
                         if (response.body() != null) {
                             response.body().close();
@@ -318,9 +209,93 @@ public class SupabaseClient {
                 }
             });
         } catch (Exception e) {
-            Log.e(TAG, "Error preparing upload", e);
-            callback.onError("Error preparing upload: " + e.getMessage());
+            telemetryError(e);
+            callback.onError("Error preparing survey upsert: " + e.getMessage());
         }
+    }
+
+    @NonNull
+    private JSONObject buildSurveyUploadJson(SurveyData surveyData) throws JSONException {
+        SimpleDateFormat isoFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+        isoFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
+
+        JSONObject jsonData = new JSONObject();
+
+        jsonData.put("client_survey_id", surveyData.getSurveyId());
+        jsonData.put("survey_name", surveyData.getSurveyName());
+
+        String dateStr;
+        if (surveyData.getStartTime() != null && surveyData.getStartTime().getTime() > 0) {
+            dateStr = isoFormat.format(surveyData.getStartTime());
+        } else {
+            dateStr = isoFormat.format(new Date());
+        }
+        jsonData.put("survey_date", dateStr);
+
+        jsonData.put("average_speed", surveyData.getAverageSpeed());
+        jsonData.put("max_speed", surveyData.getAverageSpeed() * 1.5);
+        jsonData.put("distance_km", surveyData.getTotalDistance());
+
+        JSONObject sensorData = new JSONObject();
+        sensorData.put("average_horizontal_acceleration", surveyData.getAverageHorizontalAcceleration());
+        sensorData.put("average_vertical_acceleration", surveyData.getAverageVerticalAcceleration());
+        sensorData.put("max_horizontal_acceleration", surveyData.getAverageHorizontalAcceleration() * 1.5);
+        sensorData.put("max_vertical_acceleration", surveyData.getAverageVerticalAcceleration() * 1.5);
+        jsonData.put("sensor_data", sensorData);
+
+        JSONObject metaData = new JSONObject();
+        metaData.put("images", new JSONArray());
+        metaData.put("source", "mobile_app");
+
+        String deviceId = android.provider.Settings.Secure.getString(
+            context.getContentResolver(),
+            android.provider.Settings.Secure.ANDROID_ID
+        );
+        metaData.put("device_id", deviceId != null ? deviceId : "unknown_device");
+        metaData.put("intervals", new JSONArray());
+        metaData.put("surveyor_id", "e2e_tester");
+        jsonData.put("meta_data", metaData);
+
+        try {
+            jsonData.put("json_metadata", loadExpandedMetadata(surveyData.getSurveyId()));
+        } catch (Exception e) {
+            jsonData.put("json_metadata", new JSONObject());
+        }
+
+        jsonData.put("start_latitude", surveyData.getStartLatitude());
+        jsonData.put("start_longitude", surveyData.getStartLongitude());
+        jsonData.put("end_latitude", surveyData.getEndLatitude());
+        jsonData.put("end_longitude", surveyData.getEndLongitude());
+
+        JSONArray gpsPathArray = new JSONArray();
+        for (GpsPoint point : surveyData.getGpsPath()) {
+            JSONObject pointObj = new JSONObject();
+            pointObj.put("lat", point.getLatitude());
+            pointObj.put("lng", point.getLongitude());
+            pointObj.put("alt", point.getAltitude());
+            pointObj.put("timestamp", isoFormat.format(new Date(point.getTimestamp())));
+            gpsPathArray.put(pointObj);
+        }
+        jsonData.put("gps_path", gpsPathArray);
+
+        jsonData.put("speeds", new JSONArray(surveyData.getSpeeds()));
+        jsonData.put("vertical_accelerations", new JSONArray(surveyData.getVerticalAccelerations()));
+        jsonData.put("horizontal_accelerations", new JSONArray(surveyData.getHorizontalAccelerations()));
+
+        return jsonData;
+    }
+
+    @NonNull
+    private String getAccessTokenOrAnon() {
+        String token = getAccessToken();
+        if (token == null || token.isEmpty()) {
+            return SUPABASE_ANON_KEY;
+        }
+        return token;
+    }
+
+    public void uploadSurveyDataWithoutAuth(SurveyData surveyData, SupabaseCallback callback) {
+        upsertSurveyRow(surveyData, callback);
     }
 
     public void uploadSurveyDataWithAuth(SurveyData surveyData, SupabaseCallback callback) {
@@ -391,6 +366,7 @@ public class SupabaseClient {
                     jsonData.put("json_metadata", loadExpandedMetadata(surveyData.getSurveyId()));
                 } catch (Exception e) {
                     Log.e(TAG, "Error reading metadata.json", e);
+            telemetryError(e);
                     jsonData.put("json_metadata", new JSONObject());
                 }
                 
@@ -435,6 +411,7 @@ public class SupabaseClient {
                     @Override
                     public void onFailure(@NonNull Call call, @NonNull IOException e) {
                         Log.e(TAG, "Upload failed", e);
+                    telemetryError(e);
                         mainHandler.post(() -> callback.onError("Upload failed: " + e.getMessage()));
                     }
 
@@ -472,6 +449,7 @@ public class SupabaseClient {
                                     }
                                 } catch (JSONException e) {
                                     Log.e(TAG, "Error parsing survey response", e);
+                                telemetryError(e);
                                     mainHandler.post(() -> callback.onSuccess(null));
                                 }
                             } else {
@@ -479,6 +457,7 @@ public class SupabaseClient {
                             }
                         } catch (Exception e) {
                             Log.e(TAG, "Error processing upload response", e);
+                        telemetryError(e);
                             mainHandler.post(() -> callback.onError("Error processing upload response: " + e.getMessage()));
                         } finally {
                             if (response.body() != null) {
@@ -489,6 +468,7 @@ public class SupabaseClient {
                 });
             } catch (Exception e) {
                 Log.e(TAG, "Error preparing upload", e);
+            telemetryError(e);
                 callback.onError("Error preparing upload: " + e.getMessage());
             }
         }, () -> callback.onError("Failed to refresh authentication token"));
@@ -611,6 +591,7 @@ public class SupabaseClient {
                 @Override
                 public void onFailure(@NonNull Call call, @NonNull IOException e) {
                     Log.e(TAG, "Signup network failure", e);
+                    telemetryError(e);
                     mainHandler.post(() -> callback.onError(e));
                 }
 
@@ -632,6 +613,7 @@ public class SupabaseClient {
                         }
                     } catch (Exception e) {
                         Log.e(TAG, "Error processing signup response", e);
+                        telemetryError(e);
                         mainHandler.post(() -> callback.onError(e));
                     } finally {
                         if (response.body() != null) {
@@ -642,6 +624,7 @@ public class SupabaseClient {
             });
         } catch (JSONException e) {
             Log.e(TAG, "Error creating signup request", e);
+            telemetryError(e);
             callback.onError(e);
         }
     }
@@ -754,6 +737,7 @@ public class SupabaseClient {
 
         } catch (Exception e) {
             Log.e(TAG, "Error in testApiConnectionWithoutAuth", e);
+            telemetryError(e);
             callback.onError("Error initializing API test: " + e.getMessage());
         }
     }
@@ -768,6 +752,7 @@ public class SupabaseClient {
             }
         } catch (Exception e) {
             Log.e(TAG, "Error checking network availability", e);
+            telemetryError(e);
         }
         return false;
     }
@@ -789,15 +774,18 @@ public class SupabaseClient {
                     }
                 } catch (UnknownHostException e) {
                     Log.e(TAG, "DNS Resolution failed for: " + finalHostname, e);
+                    telemetryError(e);
                     mainHandler.post(() -> callback.onDnsFailure("Unknown host: " + finalHostname + "\n" + e.getMessage()));
                 } catch (Exception e) {
                     Log.e(TAG, "DNS Resolution error for: " + finalHostname, e);
+                    telemetryError(e);
                     mainHandler.post(() -> callback.onDnsFailure("DNS error: " + e.getMessage()));
                 }
             }).start();
 
         } catch (Exception e) {
             Log.e(TAG, "Error in DNS resolution", e);
+            telemetryError(e);
             callback.onDnsFailure("Error parsing URL: " + e.getMessage());
         }
     }
@@ -863,6 +851,7 @@ public class SupabaseClient {
                 @Override
                 public void onFailure(@NonNull Call call, @NonNull IOException e) {
                     Log.e(TAG, "Test API call failed", e);
+                    telemetryError(e);
                     final String errorMessage;
                     
                     // Provide more specific error messages
@@ -925,6 +914,7 @@ public class SupabaseClient {
                         }
                     } catch (Exception e) {
                         Log.e(TAG, "Error processing test API response", e);
+                        telemetryError(e);
                         mainHandler.post(() -> callback.onError("Error processing API response: " + e.getMessage()));
                     } finally {
                         if (response.body() != null) {
@@ -935,6 +925,7 @@ public class SupabaseClient {
             });
         } catch (Exception e) {
             Log.e(TAG, "Error creating test API request", e);
+            telemetryError(e);
             callback.onError("Error creating API request: " + e.getMessage());
         }
     }
@@ -1008,6 +999,7 @@ public class SupabaseClient {
                     @Override
                     public void onFailure(@NonNull Call call, @NonNull IOException e) {
                         Log.e(TAG, "Test API call failed", e);
+                    telemetryError(e);
                         mainHandler.post(() -> callback.onError("API test failed: " + e.getMessage()));
                     }
 
@@ -1037,6 +1029,7 @@ public class SupabaseClient {
                             }
                         } catch (Exception e) {
                             Log.e(TAG, "Error processing test API response", e);
+                        telemetryError(e);
                             mainHandler.post(() -> callback.onError("Error processing API response: " + e.getMessage()));
                         } finally {
                             if (response.body() != null) {
@@ -1047,6 +1040,7 @@ public class SupabaseClient {
                 });
             } catch (Exception e) {
                 Log.e(TAG, "Error creating test API request", e);
+            telemetryError(e);
                 callback.onError("Error creating API request: " + e.getMessage());
             }
         }, () -> callback.onError("Failed to refresh authentication token"));
@@ -1078,6 +1072,7 @@ public class SupabaseClient {
                 @Override
                 public void onFailure(@NonNull Call call, @NonNull IOException e) {
                     Log.e(TAG, "Token refresh failed", e);
+                    telemetryError(e);
                     mainHandler.post(onError);
                 }
 
@@ -1103,12 +1098,14 @@ public class SupabaseClient {
                         }
                     } catch (Exception e) {
                         Log.e(TAG, "Error processing refresh token response", e);
+                        telemetryError(e);
                         mainHandler.post(onError);
                     }
                 }
             });
         } catch (Exception e) {
             Log.e(TAG, "Error refreshing token", e);
+            telemetryError(e);
             onError.run();
         }
     }
@@ -1215,6 +1212,7 @@ public class SupabaseClient {
             
         } catch (Exception e) {
             Log.e(TAG, "Error in network diagnostics", e);
+            telemetryError(e);
             callback.onError("Error running network diagnostics: " + e.getMessage());
         }
     }
@@ -1273,6 +1271,7 @@ public class SupabaseClient {
                         }
                     } catch (Exception e) {
                         Log.e(TAG, "Error parsing filename GPS", e);
+                        telemetryError(e);
                     }
 
                     // Create final copies for inner class access
@@ -1280,9 +1279,12 @@ public class SupabaseClient {
                     final double finalLon = lon;
 
                     // Create image record for DB
+                    final String storagePath = surveyId + "/" + imageFile.getName();
                     JSONObject imageRecord = new JSONObject();
                     imageRecord.put("survey_id", surveyDbId);
                     imageRecord.put("filename", imageFile.getName());
+                    imageRecord.put("storage_bucket", "survey-images");
+                    imageRecord.put("storage_path", storagePath);
                     imageRecord.put("storage_url", publicUrl);
                     imageRecord.put("latitude", lat);
                     imageRecord.put("longitude", lon);
@@ -1307,6 +1309,7 @@ public class SupabaseClient {
                                 uploadedImagesArray.put(metaImg);
                             } catch (JSONException e) {
                                 Log.e(TAG, "Error creating meta image object", e);
+                                telemetryError(e);
                             }
                             
                             // Process next image
@@ -1323,6 +1326,7 @@ public class SupabaseClient {
 
                 } catch (JSONException e) {
                     Log.e(TAG, "Error processing upload result", e);
+                    telemetryError(e);
                     uploadNextImage(files, index + 1, surveyId, surveyDbId, uploadedImagesArray, callback);
                 }
             }

@@ -12,6 +12,7 @@ import java.util.TimeZone;
 
 public class SurveyData {
     public static final String UPLOAD_STATUS_PENDING = "pending";
+    public static final String UPLOAD_STATUS_PARTIAL = "partial";
     public static final String UPLOAD_STATUS_UPLOADED = "uploaded";
 
     private String surveyId;
@@ -36,6 +37,7 @@ public class SurveyData {
     private String uploadStatus = UPLOAD_STATUS_PENDING;
     @Nullable private String uploadedAt;
     @Nullable private Integer supabaseSurveyId;
+    private int errorCount = 0;
 
     // Default constructor
     public SurveyData() {}
@@ -63,9 +65,14 @@ public class SurveyData {
     public String getUploadStatus() { return uploadStatus; }
     @Nullable public String getUploadedAt() { return uploadedAt; }
     @Nullable public Integer getSupabaseSurveyId() { return supabaseSurveyId; }
+    public int getErrorCount() { return errorCount; }
 
     public boolean isUploaded() {
         return UPLOAD_STATUS_UPLOADED.equals(uploadStatus);
+    }
+
+    public boolean isPartiallyUploaded() {
+        return UPLOAD_STATUS_PARTIAL.equals(uploadStatus);
     }
 
     // Setters
@@ -97,6 +104,7 @@ public class SurveyData {
     public void setSupabaseSurveyId(@Nullable Integer supabaseSurveyId) {
         this.supabaseSurveyId = supabaseSurveyId;
     }
+    public void setErrorCount(int errorCount) { this.errorCount = errorCount; }
 
     // Methods for Supabase upload compatibility
     public String getUserId() { return surveyId; }

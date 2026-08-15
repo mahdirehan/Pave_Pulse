@@ -99,6 +99,12 @@
             android:parentActivityName=".MainActivity" />
 
         <activity
+            android:name=".ErrorLogActivity"
+            android:label="@string/error_log_title"
+            android:exported="false"
+            android:parentActivityName=".SettingsActivity" />
+
+        <activity
             android:name=".CalibrationActivity"
             android:label="Calibration"
             android:parentActivityName=".SettingsActivity" />

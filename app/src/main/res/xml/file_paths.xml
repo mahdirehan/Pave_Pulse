@@ -3,5 +3,8 @@
     <external-files-path
         name="surveys"
         path="surveys" />
+    <external-files-path
+        name="telemetry"
+        path="telemetry" />
     <cache-path name="cache" path="." />
 </paths>

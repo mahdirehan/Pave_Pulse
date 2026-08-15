@@ -8,7 +8,8 @@ Paveagent is a native Android application designed for road condition surveying.
 ## Features
 
 - **Real-time eIRI Calculation**: LCMS-aligned calibrated pipeline with gravity-vector projection, configurable noise gate, and distance-based windowing (5/10/15/20 m) to estimate road roughness along the road.
-- **IRI Distance Interval**: Configurable eIRI sampling spacing in Settings (5, 10, 15, or 20 meters), independent of image capture interval.
+- **Exact Chainage**: IRI readings, image captures, and interval segments all fire at exact distance multiples (e.g., 10, 20, 30 m for a 10 m interval) using a high-frequency speed-integrated odometer. Invalid windows (speed out of range or insufficient samples) still emit flagged readings to keep the grid gap-free.
+- **Survey Distance Interval**: Single configurable spacing (5, 10, 15, or 20 meters) for eIRI, image capture, and GPS interval export.
 - **IRI Calibration Settings**: Fine-tune noise threshold, calibration factor, and baseline offset in Settings to align with LCMS ground-truth measurements.
 - **GPS Tracking**: Records high-accuracy GPS tracks during surveys.
 - **Video Recording**: Continuous video recording via foreground service architecture:
@@ -16,7 +17,7 @@ Paveagent is a native Android application designed for road condition surveying.
   - Configurable quality (FHD/HD/SD) and audio toggle
   - Syncs with survey pause/resume
   - Smart export (direct MP4 or ZIP for multiple segments)
-- **Interval-Based Image Capture**: Automatically captures images at configurable distance intervals (5-100m) with GPS metadata in filenames.
+- **Interval-Based Image Capture**: Automatically captures images at the survey distance interval with GPS metadata in filenames.
 - **Survey Management**: View, retry upload, and delete survey records.
 - **Media Export**: Export survey images and videos as ZIP files for sharing or download.
 - **Storage Management**: Smart pre-flight and ongoing storage checks with low-storage alerts prevent data loss.
@@ -30,11 +31,11 @@ The app implements eIRI (estimated International Roughness Index) with an LCMS-a
 
 1. Raw accelerometer `[x, y, z]` at ~50 Hz (`SENSOR_DELAY_GAME`)
 2. Calibration offset applied (from sensor calibration prefs)
-3. Low-pass gravity filter (configurable α, default 0.90)
+3. Low-pass gravity filter (configurable α, default 0.85)
 4. Linear acceleration = calibrated − gravity
 5. **Vertical acceleration** = dot product of linear accel onto gravity unit vector (orientation-independent, signed values)
-6. Noise gate: zero samples where `|verticalAccel| < noiseThreshold` (default 0.10 m/s²)
-7. Distance window (5/10/15/20 m, user setting in Settings → IRI Sampling): accumulate travel via speed × Δt on the accelerometer timeline; compute peak and RMS when the interval is reached (sample count varies with speed)
+6. Noise gate: zero samples where `|verticalAccel| < noiseThreshold` (default 0.02 m/s²)
+7. Distance window (5/10/15/20 m, user setting in Settings → Survey Distance Interval): accumulate travel via speed × Δt on the accelerometer timeline; compute peak and RMS when the interval is reached (sample count varies with speed)
 8. Speed gate: discard window if speed outside 20–100 km/h (configurable)
 
 ### eIRI Formula
@@ -44,22 +45,36 @@ rawIRI = (α × peak + β × rms) × vehicleMultiplier
 eIRI   = max(0, rawIRI × calibrationFactor − baselineOffset)
 ```
 
-### Default Parameters (LCMS-Calibrated)
+For defaults, UI ranges, per-parameter effects, tuning workflow, and LCMS alignment guidance, see **[docs/IRI_CALIBRATION_AND_SENSITIVITY.md](docs/IRI_CALIBRATION_AND_SENSITIVITY.md)**.
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| α (peak weight) | 0.80 | Peak sensitivity for rough-road bumps |
-| β (RMS weight) | 0.30 | RMS contribution (reduced to cut noise floor) |
-| Noise threshold | 0.10 m/s² | Dead-band for MEMS sensor noise |
-| Calibration factor | 0.80 | Overall output scaling vs LCMS |
-| Baseline offset | 0.0 | Residual bias subtraction on smooth roads |
-| Gravity filter α | 0.90 | Gravity separation in low-pass filter |
+Sensitivity and calibration parameters are adjustable in **Settings** (Advanced Sensitivity, IRI Calibration, Vehicle Type, Speed Limits, Survey Distance Interval) and take effect on the next survey start.
 
-Vehicle multipliers: Sedan = 1.0, SUV = 1.2, Van = 1.1, Truck = 0.8, Motorcycle = 1.5.
+Exported `iriReadings` in `metadata.json` contain one eIRI value per distance window (`iriWindowMode: "distance"`, `iriIntervalMeters`, `surveyIntervalMeters`, `windowDistanceMeters`, `speedKmh`, plus GPS coordinates and `distanceKm` per entry).
 
-All parameters are adjustable in **Settings → IRI Calibration** and take effect on the next survey start. The IRI distance interval is set in **Settings → IRI Sampling**.
+### Exact Chainage (Phase 2)
 
-Exported `iriReadings` in `metadata.json` contain one eIRI value per distance window (`iriWindowMode: "distance"`, `iriIntervalMeters`, `windowDistanceMeters`, `speedKmh`, plus GPS coordinates and cumulative `distanceKm` per entry). LCMS calibration was originally tuned for 1-second windows; re-validation against ground-truth profiles is recommended after changing the distance interval.
+The app now uses **exact distance-based chainage**: for a 10 m interval, readings are labeled at exactly 10 m, 20 m, 30 m, etc. — never 10.7 m or 19.3 m. This is achieved by:
+
+1. **Single high-frequency odometer**: Distance is accumulated at ~50 Hz via `(speed × Δt)` in the accelerometer callback, regardless of speed validity.
+2. **Chainage ticks at exact multiples**: When the odometer crosses each interval boundary, a "chainage tick" fires that simultaneously:
+   - Emits an IRI reading with nominal `distanceKm = tickCount × interval / 1000`
+   - Triggers image capture (if GPS accuracy is adequate)
+   - Records an interval segment with exact `distanceMeters = interval`
+3. **Validity flags**: Each IRI reading includes:
+   - `valid` (boolean): true if the reading is trustworthy (enough samples and speed in valid range)
+   - `flagReason` (string, optional): `"insufficient_samples"` or `"speed_out_of_range"` when `valid=false`
+4. **Gap-free grid**: Invalid windows still emit a reading with `eIRI=0` and the flag set, ensuring the distance grid has no gaps.
+5. **Trailing partial**: The final reading at survey end uses actual `totalDistance` (not a grid multiple) since it represents a partial window shorter than one interval.
+
+This design ensures that IRI distances are directly comparable to LCMS chainage without post-processing alignment.
+
+## IRI Interval Re-aggregation (frontend only)
+
+Server-side eIRI re-processing/re-calibration has been removed. IRI is computed once by the mobile app; the frontend re-aggregates those readings to a user-chosen reporting interval entirely client-side (preview + CSV export, nothing persisted).
+
+- **Data source:** the browser reads per-reading IRI from the `public.survey_iri_readings` view (derived from `survey.json_metadata->'iriReadings'`, no raw sensor arrays). See [supabase/README.md](supabase/README.md).
+- **Re-aggregation:** IRI is length-weighted-averageable, so readings are bucketed by distance into the chosen interval; coarsening (e.g. 10 m to 20 m) is exact, finer/non-multiple targets are approximate.
+
 
 ## Project Structure
 
@@ -96,6 +111,12 @@ The app uses a custom Material theme defined in `res/values/themes.xml` and `res
 1. Open the project in Android Studio.
 2. Sync Gradle files.
 3. Build and run on a physical device (Emulators may not support all sensors).
+
+## Documentation
+
+- **[IRI Calibration & Sensitivity](docs/IRI_CALIBRATION_AND_SENSITIVITY.md)** — tuning guide for eIRI parameters (α, β, noise gate, calibration factor, baseline offset, vehicle multipliers, and related settings)
+- **[Web UI Media Integration](docs/WEB_UI_MEDIA_INTEGRATION.md)** — media upload and web UI integration
+- **[Supabase](supabase/README.md)** — database schema and survey metadata
 
 ## Permissions
 

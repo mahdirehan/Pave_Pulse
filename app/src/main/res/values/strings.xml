@@ -59,10 +59,10 @@
     <string name="detection_min_confidence_help">Detections below this threshold are hidden. Higher = fewer false positives.</string>
     <string name="detection_export_label">Export Detections</string>
 
-    <!-- IRI Distance Interval -->
-    <string name="iri_distance_interval_section_title">IRI Sampling</string>
-    <string name="iri_distance_interval_label">IRI Distance Interval (meters)</string>
-    <string name="iri_distance_interval_help">Controls how often eIRI is calculated along the road. Takes effect on the next survey start. Independent of image capture interval.</string>
+    <!-- Survey distance interval (eIRI, images, interval segments) -->
+    <string name="iri_distance_interval_section_title">Survey Distance Interval</string>
+    <string name="iri_distance_interval_label">Survey Distance Interval (meters)</string>
+    <string name="iri_distance_interval_help">Controls eIRI calculation, image capture, and GPS interval export spacing. Takes effect on the next survey start.</string>
 
     <!-- IRI Calibration (LCMS Alignment) -->
     <string name="iri_calibration_section_title">IRI Calibration</string>
@@ -72,7 +72,7 @@
     <string name="iri_calibration_factor_help">Scales overall IRI output. Adjust to match LCMS ground-truth measurements.</string>
     <string name="iri_baseline_offset_label">Baseline Offset</string>
     <string name="iri_baseline_offset_help">Subtracts residual bias from smooth-road readings.</string>
-    <string name="iri_reset_defaults_button">Reset to Calibrated Defaults</string>
+    <string name="iri_reset_defaults_button">Reset IRI to Defaults</string>
     <string name="iri_defaults_reset_toast">IRI calibration reset to defaults</string>
 
     <!-- Auto-Pause at 0 km/h -->
@@ -90,9 +90,62 @@
     <string name="storage_tips_title">Long Survey Storage Tips</string>
     <string name="storage_tips_header">Free: %1$d MB\nEstimated for 10 km: %2$d MB</string>
     <string name="storage_tips_intro">Tips for long surveys:</string>
-    <string name="storage_tip_interval">Increase image capture interval to 20-50m in Settings</string>
+    <string name="storage_tip_interval">Increase survey distance interval toward 20 m in Settings to reduce storage use</string>
     <string name="storage_tip_video_quality">Consider HD or SD quality instead of FHD</string>
     <string name="storage_tip_disable_video">Or disable video for very long surveys</string>
     <string name="storage_tip_detection">Detection adds ~50% to image size</string>
     <string name="open_settings">Open Settings</string>
+
+    <!-- Error & Crash Logs -->
+    <string name="error_log_section_title">Error &amp; Crash Logs</string>
+    <string name="error_log_section_summary">%1$d recorded event(s)</string>
+    <string name="error_log_section_help">View application crashes and errors recorded on this device.</string>
+
+    <string name="web_ui_server_section_title">Cloud eIRI Upload</string>
+    <string name="web_ui_server_url_hint">eIRI API server URL</string>
+    <string name="web_ui_internal_api_key_hint">Internal API key</string>
+    <string name="web_ui_server_section_help">After survey upload, sends private sensor data to the eIRI API for full server-side replay. Leave key empty to skip.</string>
+    <string name="web_ui_server_save_button">Save cloud upload settings</string>
+    <string name="web_ui_server_saved">Cloud upload settings saved</string>
+    <string name="sensor_archive_uploaded">Private sensor data uploaded for replay</string>
+    <string name="sensor_archive_skipped_no_key">Sensor replay skipped: internal API key not configured</string>
+    <string name="sensor_archive_upload_failed">Private sensor upload failed: %1$s</string>
+    <string name="upload_in_progress">Uploading survey to cloud…</string>
+    <string name="upload_stage">Uploading: %1$s…</string>
+    <string name="upload_complete">Survey fully uploaded to cloud</string>
+    <string name="upload_partial">Survey partially uploaded — tap Retry Upload to finish</string>
+    <string name="upload_failed_stage">Upload failed at %1$s: %2$s</string>
+    <string name="error_log_view_button">View Error Logs</string>
+    <string name="error_log_clear_button">Clear All Logs</string>
+    <string name="error_log_clear_confirm">Delete all global error logs? Survey-specific copies are kept.</string>
+    <string name="error_log_cleared">Error logs cleared</string>
+    <string name="error_log_title">Error &amp; Crash Logs</string>
+    <string name="error_log_survey_title">Survey Error Logs</string>
+    <string name="error_log_empty">No error or crash logs recorded yet.</string>
+    <string name="error_log_export">Export All</string>
+    <string name="error_log_export_crashes">Export Crashes Only</string>
+    <string name="error_log_export_crashes_empty">No crash logs to export</string>
+    <string name="error_log_export_crashes_subject">Paveagent crash logs</string>
+    <string name="error_log_export_subject">Paveagent error logs</string>
+    <string name="error_log_export_failed">Failed to export error logs</string>
+    <string name="error_log_share_entry">Share</string>
+    <string name="error_log_share_entry_subject">Paveagent error log entry</string>
+    <string name="error_log_detail_title">Error Details</string>
+    <string name="error_log_detail_time">Time</string>
+    <string name="error_log_detail_kind">Type</string>
+    <string name="error_log_detail_context">Context</string>
+    <string name="error_log_detail_component">Component</string>
+    <string name="error_log_detail_thread">Thread</string>
+    <string name="error_log_detail_exception">Exception</string>
+    <string name="error_log_detail_message">Message</string>
+    <string name="error_log_detail_app_version">App version</string>
+    <string name="error_log_detail_device">Device</string>
+    <string name="error_log_detail_android">Android</string>
+    <string name="error_log_context_survey">During survey: %1$s</string>
+    <string name="error_log_context_app">Not during survey</string>
+    <string name="error_kind_crash">Crash</string>
+    <string name="error_kind_error">Error</string>
+    <string name="error_kind_warning">Warning</string>
+    <string name="survey_error_badge">%1$d error(s)</string>
+    <string name="survey_view_error_logs">VIEW ERROR LOGS</string>
 </resources>

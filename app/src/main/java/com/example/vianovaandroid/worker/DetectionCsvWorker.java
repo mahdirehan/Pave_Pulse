@@ -9,6 +9,7 @@ import androidx.work.Worker;
 import androidx.work.WorkerParameters;
 
 import com.example.vianovaandroid.detection.DetectionMetadata;
+import com.example.vianovaandroid.telemetry.AppErrorLogger;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 
@@ -82,6 +83,7 @@ public class DetectionCsvWorker extends Worker {
             detections = parseDetections(detectionsJson);
         } catch (Exception e) {
             Log.e(TAG, "Failed to parse detections.json", e);
+            AppErrorLogger.recordError(ctx, e, TAG);
             return failure("Could not read detections: " + e.getMessage());
         }
 
@@ -117,6 +119,7 @@ public class DetectionCsvWorker extends Worker {
             writer.flush();
         } catch (Exception e) {
             Log.e(TAG, "Failed to write CSV", e);
+            AppErrorLogger.recordError(ctx, e, TAG);
             return failure("Could not write CSV: " + e.getMessage());
         }
 

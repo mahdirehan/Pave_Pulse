@@ -24,6 +24,7 @@ import androidx.core.app.ActivityCompat;
 import com.example.vianovaandroid.SettingsActivity;
 import com.example.vianovaandroid.detection.Detection;
 import com.example.vianovaandroid.detection.DetectionMetadata;
+import com.example.vianovaandroid.telemetry.AppErrorLogger;
 import com.google.android.gms.location.FusedLocationProviderClient;
 import com.google.android.gms.location.LocationCallback;
 import com.google.android.gms.location.LocationRequest;
@@ -94,11 +95,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     
     // ==================== Image Capture Settings ====================
     private static final String PREFS_SURVEY_SETTINGS = "survey_settings";
-    private static final String KEY_CAPTURE_INTERVAL = "capture_interval_meters";
-    private static final float DEFAULT_CAPTURE_INTERVAL = 5.0f;
     private static final float GPS_ACCURACY_THRESHOLD = 20.0f; // Only use accurate locations
     
-    private float captureIntervalMeters = DEFAULT_CAPTURE_INTERVAL;
     private Location lastCaptureLocation = null;
     private int imagesCaptured = 0;
 
@@ -118,13 +116,12 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     // ==================== eIRI Windowed Calculation (matching Python iricode.py) ====================
     // Algorithm: eIRI = alpha * peak + beta * rms
     // Window: distance-based segment of vertical acceleration data
-    private static final String KEY_IRI_INTERVAL_METERS = "iri_interval_meters";
     private static final float DEFAULT_IRI_INTERVAL_METERS = 10f;
     private static final int MIN_IRI_SAMPLES = 8;
     private static final float PARTIAL_WINDOW_DISTANCE_FRACTION = 0.5f;
 
-    private float iriAlpha = 0.8f;  // Peak weight
-    private float iriBeta = 0.5f;   // RMS weight
+    private float iriAlpha = SettingsActivity.DEFAULT_IRI_ALPHA;
+    private float iriBeta = SettingsActivity.DEFAULT_IRI_BETA;
     private float iriIntervalMeters = DEFAULT_IRI_INTERVAL_METERS;
     
     // Advanced settings
@@ -132,16 +129,18 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     private float maxSpeedKmh = 100f;
     private float vehicleMultiplier = 1.0f;
     
-    // IRI Calibration parameters (LCMS alignment)
-    private float noiseThreshold = 0.10f;        // Dead-band threshold for sensor noise
-    private float calibrationFactor = 0.80f;     // Post-calculation scaling factor
-    private float baselineOffset = 0.0f;         // Baseline subtraction for smooth roads
-    private float gravityFilterAlpha = 0.90f;    // Gravity low-pass filter coefficient
+    // IRI Calibration parameters
+    private float noiseThreshold = SettingsActivity.DEFAULT_NOISE_THRESHOLD;
+    private float calibrationFactor = SettingsActivity.DEFAULT_CALIBRATION_FACTOR;
+    private float baselineOffset = SettingsActivity.DEFAULT_BASELINE_OFFSET;
+    private float gravityFilterAlpha = SettingsActivity.DEFAULT_GRAVITY_FILTER_ALPHA;
     
     // Buffer for vertical acceleration readings within the current distance window
     private final List<Float> verticalAccelBuffer = new ArrayList<>();
     private float iriWindowDistanceM = 0f;
     private long lastAccelTimestampNs = 0;
+    /** Counter for chainage ticks; first tick at interval meters, then 2*interval, etc. */
+    private long chainageTickCount = 0;
     
     // Store all eIRI segments for export (matching Python output structure)
     private final List<IRISegment> iriSegments = new ArrayList<>();
@@ -179,6 +178,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     @Nullable private File intervalsFilePath;
     @Nullable private SurveySessionWriter sessionWriter;
     @Nullable private IriStreamWriter iriWriter;
+    @Nullable private IriSamplesStreamWriter iriSamplesWriter;
     @Nullable private GpsStreamWriter gpsWriter;
     @Nullable private DetectionStreamWriter detectionWriter;
     @Nullable private File currentSurveyDir;
@@ -270,9 +270,14 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         public final double distanceKm;
         public final float windowDistanceMeters;
         public final float speedKmh;
+        /** True when eIRI is trustworthy (enough samples and speed in valid range). */
+        public final boolean valid;
+        /** Non-null when valid==false: "insufficient_samples" or "speed_out_of_range". */
+        @Nullable public final String flagReason;
 
         public IRISegment(int id, long timestamp, double latitude, double longitude,
-                          float eIRI, double distanceKm, float windowDistanceMeters, float speedKmh) {
+                          float eIRI, double distanceKm, float windowDistanceMeters, float speedKmh,
+                          boolean valid, @Nullable String flagReason) {
             this.id = id;
             this.timestamp = timestamp;
             this.latitude = latitude;
@@ -281,6 +286,15 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             this.distanceKm = distanceKm;
             this.windowDistanceMeters = windowDistanceMeters;
             this.speedKmh = speedKmh;
+            this.valid = valid;
+            this.flagReason = flagReason;
+        }
+
+        /** Convenience constructor for valid segments (backwards compatibility). */
+        public IRISegment(int id, long timestamp, double latitude, double longitude,
+                          float eIRI, double distanceKm, float windowDistanceMeters, float speedKmh) {
+            this(id, timestamp, latitude, longitude, eIRI, distanceKm, windowDistanceMeters, speedKmh,
+                 true, null);
         }
     }
     
@@ -510,6 +524,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         this.iriSegments.clear();
         this.iriWindowDistanceM = 0f;
         this.lastAccelTimestampNs = 0;
+        this.chainageTickCount = 0;
         
         // Reset Interval buffers
         this.intervalSegments.clear();
@@ -522,15 +537,13 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         this.intervalStartLocation = null; // Will be set on first location update
         this.lastIntervalEndLocation = null; // Reset interval tracking (independent of image capture)
         
-        // Load capture interval from settings
         SharedPreferences surveyPrefs = context.getSharedPreferences(PREFS_SURVEY_SETTINGS, Context.MODE_PRIVATE);
-        this.captureIntervalMeters = surveyPrefs.getFloat(KEY_CAPTURE_INTERVAL, DEFAULT_CAPTURE_INTERVAL);
         this.iriIntervalMeters = snapIriIntervalMeters(
-                surveyPrefs.getFloat(KEY_IRI_INTERVAL_METERS, DEFAULT_IRI_INTERVAL_METERS));
+                surveyPrefs.getFloat(SettingsActivity.KEY_IRI_INTERVAL_METERS, DEFAULT_IRI_INTERVAL_METERS));
         
         // Load Advanced Settings
-        this.iriAlpha = surveyPrefs.getFloat("iri_alpha", 0.8f);
-        this.iriBeta = surveyPrefs.getFloat("iri_beta", 0.30f);  // Default changed to 0.30 for LCMS alignment
+        this.iriAlpha = surveyPrefs.getFloat("iri_alpha", SettingsActivity.DEFAULT_IRI_ALPHA);
+        this.iriBeta = surveyPrefs.getFloat("iri_beta", SettingsActivity.DEFAULT_IRI_BETA);
         this.minSpeedKmh = surveyPrefs.getFloat("speed_min_kmh", 20f);
         this.maxSpeedKmh = surveyPrefs.getFloat("speed_max_kmh", 100f);
 
@@ -543,11 +556,11 @@ public class SurveyManager implements SensorEventListener, LocationListener {
                 SettingsActivity.KEY_AUTO_PAUSE_RESUME_SPEED_KMH,
                 SettingsActivity.DEFAULT_AUTO_PAUSE_RESUME_SPEED_KMH);
         
-        // Load IRI Calibration Settings (LCMS alignment)
-        this.noiseThreshold = surveyPrefs.getFloat("noise_threshold", 0.10f);
-        this.calibrationFactor = surveyPrefs.getFloat("iri_calibration_factor", 0.80f);
-        this.baselineOffset = surveyPrefs.getFloat("iri_baseline_offset", 0.0f);
-        this.gravityFilterAlpha = surveyPrefs.getFloat("gravity_filter_alpha", 0.90f);
+        // Load IRI Calibration Settings
+        this.noiseThreshold = surveyPrefs.getFloat("noise_threshold", SettingsActivity.DEFAULT_NOISE_THRESHOLD);
+        this.calibrationFactor = surveyPrefs.getFloat("iri_calibration_factor", SettingsActivity.DEFAULT_CALIBRATION_FACTOR);
+        this.baselineOffset = surveyPrefs.getFloat("iri_baseline_offset", SettingsActivity.DEFAULT_BASELINE_OFFSET);
+        this.gravityFilterAlpha = surveyPrefs.getFloat("gravity_filter_alpha", SettingsActivity.DEFAULT_GRAVITY_FILTER_ALPHA);
         
         // Determine Vehicle Multiplier
         int vehicleType = surveyPrefs.getInt("vehicle_type", 0); 
@@ -592,6 +605,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             intervalWriter = new IntervalStreamWriter(currentSurveyDir);
             intervalsFilePath = intervalWriter.getOutputFile();
             iriWriter = new IriStreamWriter(currentSurveyDir);
+            iriSamplesWriter = new IriSamplesStreamWriter(currentSurveyDir);
             gpsWriter = new GpsStreamWriter(currentSurveyDir);
             detectionWriter = new DetectionStreamWriter(currentSurveyDir);
             sessionWriter = new SurveySessionWriter(currentSurveyDir);
@@ -600,16 +614,17 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             Log.d(TAG, "Stream writers initialized for " + currentSurveyId);
         } catch (IOException e) {
             Log.e(TAG, "Failed to initialize stream writers", e);
+            AppErrorLogger.recordError(context, e, TAG);
             intervalWriter = null;
             intervalsFilePath = null;
             iriWriter = null;
+            iriSamplesWriter = null;
             gpsWriter = null;
             detectionWriter = null;
             sessionWriter = null;
         }
 
-        Log.d(TAG, "Image capture interval set to: " + captureIntervalMeters + " meters");
-        Log.d(TAG, "IRI distance interval set to: " + iriIntervalMeters + " meters");
+        Log.d(TAG, "Survey distance interval set to: " + iriIntervalMeters + " meters");
         
         // Start collecting data
         startLocationUpdates();
@@ -629,6 +644,11 @@ public class SurveyManager implements SensorEventListener, LocationListener {
      */
     public String getCurrentSurveyId() {
         return currentSurveyId;
+    }
+
+    @Nullable
+    public String getCurrentSurveyName() {
+        return currentSurveyName;
     }
     
     /**
@@ -780,11 +800,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         }
         
         // Process any remaining partial distance window before stopping
-        if (!verticalAccelBuffer.isEmpty()
-                && iriWindowDistanceM >= iriIntervalMeters * PARTIAL_WINDOW_DISTANCE_FRACTION
-                && verticalAccelBuffer.size() >= MIN_IRI_SAMPLES) {
-            processIRIWindow();
-        }
+        // Uses actual totalDistance as label since it's not a full grid interval
+        processTrailingPartialWindow();
         
         // Save any partial interval data that hasn't been recorded yet
         savePartialIntervalIfNeeded();
@@ -1096,6 +1113,30 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     
     // ==================== eIRI Calculation (matching Python iricode.py) ====================
     
+    private float calculateRawWindowIri(List<Float> accelerations) {
+        if (accelerations == null || accelerations.isEmpty()) {
+            return 0f;
+        }
+
+        float peak = 0f;
+        float sumSquares = 0f;
+
+        for (Float accel : accelerations) {
+            float absAccel = Math.abs(accel);
+            if (absAccel > peak) {
+                peak = absAccel;
+            }
+            sumSquares += accel * accel;
+        }
+
+        float rms = (float) Math.sqrt(sumSquares / accelerations.size());
+        return (this.iriAlpha * peak + this.iriBeta * rms) * this.vehicleMultiplier;
+    }
+
+    private float applyIriCalibration(float rawIRI) {
+        return Math.max(0f, rawIRI * this.calibrationFactor - this.baselineOffset);
+    }
+
     /**
      * Calculate eIRI for the current window using the calibrated algorithm:
      * rawIRI = (alpha * peak + beta * rms) * vehicleMultiplier
@@ -1112,31 +1153,13 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         if (accelerations == null || accelerations.isEmpty()) {
             return 0f;
         }
-        
-        // Calculate peak (maximum absolute value)
-        float peak = 0f;
-        float sumSquares = 0f;
-        
-        for (Float accel : accelerations) {
-            float absAccel = Math.abs(accel);
-            if (absAccel > peak) {
-                peak = absAccel;
-            }
-            sumSquares += accel * accel;
-        }
-        
-        // Calculate RMS (Root Mean Square)
-        float rms = (float) Math.sqrt(sumSquares / accelerations.size());
-        
-        // Calculate raw eIRI using the base formula
-        float rawIRI = (this.iriAlpha * peak + this.iriBeta * rms) * this.vehicleMultiplier;
-        
-        // Apply LCMS calibration: scale and subtract baseline
-        float eIRI = Math.max(0f, rawIRI * this.calibrationFactor - this.baselineOffset);
-        
-        Log.d(TAG, String.format("Window IRI: peak=%.3f, rms=%.3f, rawIRI=%.3f, eIRI=%.3f (samples=%d)", 
-            peak, rms, rawIRI, eIRI, accelerations.size()));
-        
+
+        float rawIRI = calculateRawWindowIri(accelerations);
+        float eIRI = applyIriCalibration(rawIRI);
+
+        Log.d(TAG, String.format("Window IRI: rawIRI=%.3f, eIRI=%.3f (samples=%d)",
+            rawIRI, eIRI, accelerations.size()));
+
         return eIRI;
     }
     
@@ -1158,96 +1181,171 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     /**
      * Close all completed distance windows. Multiple windows may close in one accelerometer tick
      * when distance has overshot the interval threshold.
+     * 
+     * Phase 2: always emits a grid entry per tick (even if invalid) to keep distances exact.
      */
     private void closeIriWindowsIfReady() {
         while (iriWindowDistanceM >= iriIntervalMeters) {
-            if (verticalAccelBuffer.size() < MIN_IRI_SAMPLES) {
-                break;
-            }
-            if (!processIRIWindow()) {
-                break;
-            }
+            chainageTickCount++;
+            processChainageTick();
             iriWindowDistanceM -= iriIntervalMeters;
         }
     }
 
     /**
-     * Process the acceleration buffer when a distance window is complete.
-     *
-     * @return true if eIRI was calculated and stored, false if the window was skipped
+     * Process a single chainage tick at exact distance (chainageTickCount * iriIntervalMeters).
+     * Called once per complete interval from closeIriWindowsIfReady().
+     * 
+     * Phase 2: always emits an IRISegment with nominal distance; validity flags indicate
+     * whether eIRI is trustworthy.
      */
-    private boolean processIRIWindow() {
-        if (verticalAccelBuffer.isEmpty()) {
-            return false;
-        }
-
-        if (verticalAccelBuffer.size() < MIN_IRI_SAMPLES) {
-            Log.d(TAG, "Skipping IRI window: only " + verticalAccelBuffer.size() + " samples");
-            iriWindowDistanceM = 0f;
-            resetIriWindowState();
-            return false;
-        }
-
+    private void processChainageTick() {
+        // Nominal distance label: exact multiple of interval
+        double nominalDistanceKm = (chainageTickCount * iriIntervalMeters) / 1000.0;
+        
+        // Determine validity
+        boolean hasSufficientSamples = verticalAccelBuffer.size() >= MIN_IRI_SAMPLES;
         boolean isSpeedValid = currentSpeed >= minSpeedKmh && currentSpeed <= maxSpeedKmh;
-
-        if (!isSpeedValid) {
-             Log.d(TAG, "Skipping IRI Window: Speed " + currentSpeed + " outside range (" + minSpeedKmh + "-" + maxSpeedKmh + ")");
-             iriWindowDistanceM = 0f;
-             resetIriWindowState();
-             return false;
+        boolean valid = hasSufficientSamples && isSpeedValid;
+        
+        String flagReason = null;
+        if (!hasSufficientSamples) {
+            flagReason = "insufficient_samples";
+        } else if (!isSpeedValid) {
+            flagReason = "speed_out_of_range";
         }
-
-        // Calculate eIRI for this window
-        float windowIRI = calculateWindowIRI(verticalAccelBuffer);
-
-        // Update current IRI (for real-time display)
-        currentIRI = windowIRI;
-
-        // Update statistics
-        if (isRecording && !isPaused) {
+        
+        // Calculate IRI (valid or zero for invalid)
+        float rawWindowIRI = 0f;
+        float windowIRI = 0f;
+        if (valid && !verticalAccelBuffer.isEmpty()) {
+            rawWindowIRI = calculateRawWindowIri(verticalAccelBuffer);
+            windowIRI = applyIriCalibration(rawWindowIRI);
+        }
+        
+        // Build and store the segment (always, to keep grid gap-free)
+        buildAndStoreIriSegment(rawWindowIRI, windowIRI, nominalDistanceKm, valid, flagReason);
+        
+        // Reset buffer for next window
+        resetIriWindowState();
+        
+        // Trigger image capture at this chainage tick (if GPS available and accurate)
+        if (lastLocation != null && currentAccuracy < GPS_ACCURACY_THRESHOLD) {
+            triggerImageCapture(lastLocation);
+        }
+        
+        // Record interval segment at this chainage tick (exact interval length)
+        if (lastLocation != null) {
+            recordIntervalSegment(lastLocation, iriIntervalMeters);
+        }
+    }
+    
+    /**
+     * Shared helper to build and store an IRISegment. Used by processChainageTick() for
+     * exact-chainage readings and by processTrailingPartialWindow() for the final partial.
+     * 
+     * @param rawWindowIRI  raw IRI before calibration (0 if invalid)
+     * @param windowIRI     calibrated eIRI (0 if invalid)
+     * @param distanceKmLabel distance label for this segment (exact multiple or actual for trailing)
+     * @param valid         true if eIRI is trustworthy
+     * @param flagReason    null if valid, otherwise "insufficient_samples" or "speed_out_of_range"
+     */
+    private void buildAndStoreIriSegment(float rawWindowIRI, float windowIRI,
+                                          double distanceKmLabel, boolean valid,
+                                          @Nullable String flagReason) {
+        // Update current IRI for real-time display (only if valid)
+        if (valid) {
+            currentIRI = windowIRI;
+        }
+        
+        // Update statistics only for valid readings
+        if (isRecording && !isPaused && valid) {
             iriSum += windowIRI;
             dataPoints++;
             if (windowIRI > maxIRI) {
                 maxIRI = windowIRI;
             }
-
-            // Add to interval buffer
+        }
+        
+        // Add to interval buffer for interval-level aggregation
+        if (isRecording && !isPaused) {
             intervalIRIs.add(windowIRI);
-
-            // Store segment with GPS coordinates
-            IRISegment segment = new IRISegment(
-                iriSegments.size(),
-                System.currentTimeMillis(),
-                currentLatitude,
-                currentLongitude,
-                windowIRI,
-                totalDistance,
-                iriIntervalMeters,
-                currentSpeed
-            );
-            iriSegments.add(segment);
-
-            if (iriWriter != null) {
-                try {
-                    iriWriter.writeReading(segment);
-                } catch (IOException e) {
-                    Log.e(TAG, "Failed to stream IRI reading", e);
-                }
+        }
+        
+        // Build segment with validity info
+        IRISegment segment = new IRISegment(
+            iriSegments.size(),
+            System.currentTimeMillis(),
+            currentLatitude,
+            currentLongitude,
+            windowIRI,
+            distanceKmLabel,
+            iriIntervalMeters,
+            currentSpeed,
+            valid,
+            flagReason
+        );
+        iriSegments.add(segment);
+        
+        // Stream to disk
+        if (iriWriter != null) {
+            try {
+                iriWriter.writeReading(segment, rawWindowIRI);
+            } catch (IOException e) {
+                Log.e(TAG, "Failed to stream IRI reading", e);
             }
-
-            Log.d(TAG, String.format("IRI Segment #%d: eIRI=%.2f at (%.6f, %.6f), distance=%.3f km, window=%.0fm, speed=%.1f km/h",
-                segment.id, segment.eIRI, segment.latitude, segment.longitude, segment.distanceKm,
-                segment.windowDistanceMeters, segment.speedKmh));
         }
-
-        // Notify listener with new IRI value
-        final SurveyDataListener currentListener = this.listener;
-
-        if (currentListener != null) {
-            final float iri = currentIRI;
-            mainHandler.post(() -> currentListener.onIRIUpdate(iri, getIRIStatus(iri)));
+        
+        Log.d(TAG, String.format("IRI Segment #%d: eIRI=%.2f at (%.6f, %.6f), distance=%.3f km, window=%.0fm, speed=%.1f km/h, valid=%b%s",
+            segment.id, segment.eIRI, segment.latitude, segment.longitude, segment.distanceKm,
+            segment.windowDistanceMeters, segment.speedKmh, segment.valid,
+            segment.flagReason != null ? " (" + segment.flagReason + ")" : ""));
+        
+        // Notify listener with new IRI value (only for valid readings)
+        if (valid) {
+            final SurveyDataListener currentListener = this.listener;
+            if (currentListener != null) {
+                final float iri = currentIRI;
+                mainHandler.post(() -> currentListener.onIRIUpdate(iri, getIRIStatus(iri)));
+            }
         }
-
+    }
+    
+    /**
+     * Process trailing partial window at survey stop. Unlike processChainageTick(), this uses
+     * the actual totalDistance as the label since it's not a full grid interval.
+     * 
+     * @return true if a partial segment was recorded
+     */
+    private boolean processTrailingPartialWindow() {
+        if (verticalAccelBuffer.isEmpty()) {
+            return false;
+        }
+        
+        if (iriWindowDistanceM < iriIntervalMeters * PARTIAL_WINDOW_DISTANCE_FRACTION) {
+            Log.d(TAG, "Trailing partial too small: " + iriWindowDistanceM + "m");
+            return false;
+        }
+        
+        if (verticalAccelBuffer.size() < MIN_IRI_SAMPLES) {
+            Log.d(TAG, "Trailing partial insufficient samples: " + verticalAccelBuffer.size());
+            return false;
+        }
+        
+        boolean isSpeedValid = currentSpeed >= minSpeedKmh && currentSpeed <= maxSpeedKmh;
+        
+        float rawWindowIRI = 0f;
+        float windowIRI = 0f;
+        boolean valid = isSpeedValid;
+        String flagReason = isSpeedValid ? null : "speed_out_of_range";
+        
+        if (valid) {
+            rawWindowIRI = calculateRawWindowIri(verticalAccelBuffer);
+            windowIRI = applyIriCalibration(rawWindowIRI);
+        }
+        
+        // Use actual totalDistance for the trailing partial (not a grid point)
+        buildAndStoreIriSegment(rawWindowIRI, windowIRI, totalDistance, valid, flagReason);
         resetIriWindowState();
         return true;
     }
@@ -1340,12 +1438,13 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         }
         
         // ==================== Distance-Windowed eIRI Calculation ====================
+        // Phase 2: accumulate distance unconditionally (speed validity only affects IRI
+        // trustworthiness at tick time, not whether the odometer advances).
         if (isRecording && !isPaused) {
             long timestampNs = event.timestamp;
             if (lastAccelTimestampNs > 0) {
                 float dtSeconds = (timestampNs - lastAccelTimestampNs) / 1_000_000_000f;
-                if (dtSeconds > 0f && dtSeconds < 1.0f
-                        && currentSpeed >= minSpeedKmh && currentSpeed <= maxSpeedKmh) {
+                if (dtSeconds > 0f && dtSeconds < 1.0f && currentSpeed > 0f) {
                     iriWindowDistanceM += (currentSpeed / 3.6f) * dtSeconds;
                 }
             }
@@ -1353,6 +1452,23 @@ public class SurveyManager implements SensorEventListener, LocationListener {
 
             // Raw, unsmoothed vertical acceleration for accurate IRI calculation
             verticalAccelBuffer.add(verticalAccel);
+
+            if (iriSamplesWriter != null
+                    && currentSpeed >= minSpeedKmh
+                    && currentSpeed <= maxSpeedKmh) {
+                try {
+                    iriSamplesWriter.writeSample(
+                            event.timestamp,
+                            verticalAccel,
+                            currentSpeed,
+                            currentLatitude,
+                            currentLongitude
+                    );
+                } catch (IOException e) {
+                    Log.e(TAG, "Failed to stream IRI sample", e);
+                }
+            }
+
             closeIriWindowsIfReady();
         }
         
@@ -1434,23 +1550,20 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             }
             
             // Interval tracking - buffer data regardless of GPS accuracy
+            // Phase 2: buffering only; closing is handled by processChainageTick()
             if (intervalStartLocation == null) {
                 intervalStartLocation = location;
             }
             intervalPath.add(location);
             intervalSpeeds.add(currentSpeed);
             
-            // Check and record interval based on distance alone (not gated by GPS accuracy)
-            // This ensures intervals are always recorded when distance threshold is met
+            // Initialize interval tracking on first fix (periodic recording in processChainageTick)
             checkAndRecordInterval(location);
         }
         
         // ==================== Image Capture Logic ====================
-        // Only trigger capture if:
-        // 1. Recording is active
-        // 2. GPS accuracy is good (< 20m)
-        // 3. Distance threshold is met
-        // Note: Interval recording is now separate from image capture
+        // Phase 2: Periodic captures at exact chainage now handled by processChainageTick().
+        // This block handles only the initial start-of-road capture.
         if (isRecording && !isPaused && currentAccuracy < GPS_ACCURACY_THRESHOLD) {
             checkAndTriggerImageCapture(location);
         }
@@ -1491,29 +1604,17 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     }
     
     /**
-     * Check if distance threshold is met and trigger image capture.
-     * Note: This method ONLY handles image capture. Interval recording is now
-     * handled separately by checkAndRecordInterval() which runs regardless of GPS accuracy.
+     * Handle initial image capture at survey start.
+     * Phase 2: Periodic image captures are now triggered by processChainageTick() at
+     * exact chainage intervals; this method only handles the start-of-road capture.
      */
     private void checkAndTriggerImageCapture(Location location) {
         if (lastCaptureLocation == null) {
-            // First accurate GPS fix - trigger first image capture
-            // Note: Don't update lastCaptureLocation here - wait for capture success callback
+            // First accurate GPS fix - trigger first image capture at road start
             triggerImageCapture(location);
             Log.d(TAG, "Initial image capture triggered (GPS accuracy good)");
-            return;
         }
-        
-        float distanceSinceLastCapture = lastCaptureLocation.distanceTo(location);
-        
-        if (distanceSinceLastCapture >= captureIntervalMeters) {
-            // Distance threshold met - trigger image capture
-            // Note: lastCaptureLocation will be updated via confirmImageCaptureSuccess()
-            // when the fragment confirms the image was actually saved
-            triggerImageCapture(location);
-            Log.d(TAG, String.format("Image capture triggered at %.2fm distance (interval: %.0fm)", 
-                distanceSinceLastCapture, captureIntervalMeters));
-        }
+        // Periodic captures now handled by processChainageTick()
     }
 
     private void recordIntervalSegment(Location endLocation, float distanceMeters) {
@@ -1640,9 +1741,9 @@ public class SurveyManager implements SensorEventListener, LocationListener {
     }
     
     /**
-     * Check if distance threshold is met and record an interval segment.
-     * This is independent of GPS accuracy and image capture - intervals are always
-     * recorded based on distance traveled to ensure IRI data is never lost.
+     * Initialize interval tracking on first location fix.
+     * Phase 2: Periodic interval recording is now triggered by processChainageTick() at
+     * exact chainage intervals; this method only handles first-fix initialization.
      */
     private void checkAndRecordInterval(Location location) {
         if (lastIntervalEndLocation == null) {
@@ -1650,16 +1751,8 @@ public class SurveyManager implements SensorEventListener, LocationListener {
             lastIntervalEndLocation = location;
             intervalStartLocation = location;
             intervalStartTime = System.currentTimeMillis();
-            return;
         }
-        
-        float distanceSinceLastInterval = lastIntervalEndLocation.distanceTo(location);
-        
-        if (distanceSinceLastInterval >= captureIntervalMeters) {
-            // Record the interval segment
-            recordIntervalSegment(location, distanceSinceLastInterval);
-            lastIntervalEndLocation = location;
-        }
+        // Periodic interval recording now handled by processChainageTick()
     }
 
     // ==================== Session checkpoint (crash recovery) ====================
@@ -1671,7 +1764,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         snapshot.surveyName = currentSurveyName;
         snapshot.startTimeMs = startTime;
         snapshot.iriIntervalMeters = iriIntervalMeters;
-        snapshot.captureIntervalMeters = captureIntervalMeters;
+        snapshot.captureIntervalMeters = iriIntervalMeters;
         snapshot.distanceKm = totalDistance;
         long now = System.currentTimeMillis();
         long paused = totalPausedTime;
@@ -1702,6 +1795,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
                     buildSessionSnapshot(), SurveySessionWriter.STATUS_RECORDING);
         } catch (IOException e) {
             Log.e(TAG, "checkpointSession failed", e);
+            AppErrorLogger.recordWarning(context, e, TAG);
         }
     }
 
@@ -1713,6 +1807,7 @@ public class SurveyManager implements SensorEventListener, LocationListener {
                     buildSessionSnapshot(), SurveySessionWriter.STATUS_INTERRUPTED);
         } catch (IOException e) {
             Log.e(TAG, "markInterrupted failed", e);
+            AppErrorLogger.recordWarning(context, e, TAG);
         }
     }
 
@@ -1755,6 +1850,10 @@ public class SurveyManager implements SensorEventListener, LocationListener {
         if (iriWriter != null) {
             iriWriter.close();
             iriWriter = null;
+        }
+        if (iriSamplesWriter != null) {
+            iriSamplesWriter.close();
+            iriSamplesWriter = null;
         }
         if (gpsWriter != null) {
             gpsWriter.close();

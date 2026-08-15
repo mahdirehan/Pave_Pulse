@@ -52,6 +52,20 @@
             android:visibility="gone"/>
 
         <TextView
+            android:id="@+id/errorBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textSize="12sp"
+            android:textColor="#FFFFFF"
+            android:background="#D32F2F"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="2dp"
+            android:paddingBottom="2dp"
+            android:layout_marginTop="4dp"
+            android:visibility="gone"/>
+
+        <TextView
             android:id="@+id/surveyId"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -138,6 +152,16 @@
             android:text="EXPORT DETECTIONS (CSV)"
             android:textSize="13sp"
             android:layout_marginTop="8dp"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"/>
+
+        <Button
+            android:id="@+id/viewErrorLogsButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/survey_view_error_logs"
+            android:textSize="13sp"
+            android:layout_marginTop="8dp"
+            android:visibility="gone"
             style="@style/Widget.MaterialComponents.Button.OutlinedButton"/>
 
         <Button

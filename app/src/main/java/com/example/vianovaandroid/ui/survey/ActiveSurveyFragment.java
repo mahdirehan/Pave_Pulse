@@ -48,6 +48,7 @@ import com.example.vianovaandroid.SettingsActivity;
 import com.example.vianovaandroid.detection.Detection;
 import com.example.vianovaandroid.detection.DetectionOverlayDrawer;
 import com.example.vianovaandroid.detection.DetectionOverlayView;
+import com.example.vianovaandroid.telemetry.AppErrorLogger;
 import com.example.vianovaandroid.survey.SurveyForegroundService;
 import com.example.vianovaandroid.survey.SurveyManager;
 import com.example.vianovaandroid.survey.SurveyStorageTips;
@@ -547,6 +548,7 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
             return true;
         } catch (Exception e) {
             Log.e(TAG, "Error checking storage", e);
+            AppErrorLogger.recordError(requireContext(), e, TAG);
             return true;
         }
     }
@@ -713,7 +715,7 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
                                      @NonNull Location location) {
         try {
             Bitmap annotated = drawDetectionsOnBitmap(captured, detections);
-            boolean wrote = writeJpegToFile(annotated, photoFile, /*quality=*/ 85);
+            boolean wrote = writeJpegToFile(requireContext(), annotated, photoFile, /*quality=*/ 85);
             if (annotated != captured) annotated.recycle();
             captured.recycle();
 
@@ -727,6 +729,7 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         } catch (Throwable t) {
             captureInProgress.set(false);
             Log.e(TAG, "Error annotating capture " + filename, t);
+            AppErrorLogger.recordError(requireContext(), t, TAG);
             if (!captured.isRecycled()) captured.recycle();
         }
     }
@@ -767,6 +770,8 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         if (isTransientError(exception) && captureErrorCount < MAX_RETRY_COUNT) {
             new Handler(Looper.getMainLooper()).postDelayed(
                     () -> captureAndSaveImage(location, surveyId), 1000);
+        } else {
+            AppErrorLogger.recordError(requireContext(), exception, TAG);
         }
     }
 
@@ -809,12 +814,14 @@ public class ActiveSurveyFragment extends Fragment implements SurveyManager.Surv
         return DetectionOverlayDrawer.drawOnBitmap(src, detections, showDetectionConfidence);
     }
 
-    private static boolean writeJpegToFile(@NonNull Bitmap bitmap,
+    private static boolean writeJpegToFile(@NonNull Context context,
+                                           @NonNull Bitmap bitmap,
                                            @NonNull File outFile, int quality) {
         try (FileOutputStream fos = new FileOutputStream(outFile)) {
             return bitmap.compress(Bitmap.CompressFormat.JPEG, quality, fos);
         } catch (IOException e) {
             Log.e(TAG, "writeJpegToFile failed", e);
+            AppErrorLogger.recordError(context, e, TAG);
             return false;
         }
     }

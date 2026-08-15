@@ -5,7 +5,6 @@ import android.app.ProgressDialog;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -42,8 +41,11 @@ import androidx.work.WorkManager;
 
 import com.example.vianovaandroid.data.GpsPoint;
 import com.example.vianovaandroid.data.SupabaseClient;
+import com.example.vianovaandroid.upload.SurveyUploadOrchestrator;
+import com.example.vianovaandroid.upload.SurveyUploadStages;
 import com.example.vianovaandroid.survey.SurveyCatalog;
 import com.example.vianovaandroid.survey.SurveyPersistence;
+import com.example.vianovaandroid.telemetry.AppErrorLogger;
 import com.example.vianovaandroid.data.SurveyData;
 import com.example.vianovaandroid.worker.DetectionCsvWorker;
 import com.example.vianovaandroid.worker.ImageZipWorker;
@@ -149,6 +151,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             Toast.makeText(this, "Survey deleted", Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             Log.e(TAG, "Error deleting survey: " + e.getMessage());
+            AppErrorLogger.recordError(this, e, TAG);
             Toast.makeText(this, "Error deleting survey", Toast.LENGTH_SHORT).show();
         }
     }
@@ -203,6 +206,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             });
         } catch (Exception e) {
             Log.e(TAG, "Error loading surveys", e);
+            AppErrorLogger.recordError(this, e, TAG);
             Toast.makeText(this, "Error loading surveys: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
@@ -246,6 +250,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             }
         } catch (Exception e) {
             Log.e(TAG, "Error downloading KML: " + e.getMessage());
+            AppErrorLogger.recordError(this, e, TAG);
             Toast.makeText(this, "Error downloading KML: " + e.getMessage(), Toast.LENGTH_SHORT).show();
         }
     }
@@ -279,6 +284,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             }
         } catch (Exception e) {
             Log.e(TAG, "Error downloading metadata: " + e.getMessage());
+            AppErrorLogger.recordError(this, e, TAG);
             Toast.makeText(this, "Error downloading metadata: " + e.getMessage(), Toast.LENGTH_SHORT).show();
         }
     }
@@ -288,44 +294,64 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             supabaseClient = new SupabaseClient(this);
         }
 
-        supabaseClient.uploadSurveyData(survey, new SupabaseClient.SupabaseCallback() {
+        ProgressDialog progress = new ProgressDialog(this);
+        progress.setMessage(getString(R.string.upload_in_progress));
+        progress.setCancelable(false);
+        progress.show();
+
+        SurveyUploadOrchestrator orchestrator = new SurveyUploadOrchestrator(this);
+        orchestrator.uploadAll(survey, new SurveyUploadOrchestrator.Callback() {
             @Override
-            public void onSuccess(JSONObject result) {
+            public void onStageComplete(@NonNull String stage) {
+                runOnUiThread(() -> progress.setMessage(getString(R.string.upload_stage, stage)));
+            }
+
+            @Override
+            public void onComplete(@NonNull SurveyUploadStages stages, @NonNull JSONObject result) {
                 runOnUiThread(() -> {
-                    try {
-                        int supabaseId = result != null ? result.optInt("id", -1) : -1;
-                        if (supabaseId > 0) {
-                            SurveyCatalog.markUploaded(
-                                    SurveyHistoryActivity.this,
-                                    survey.getSurveyId(),
-                                    supabaseId);
-                        }
-                        updateSurveyUploadState(survey.getSurveyId(), supabaseId);
+                    progress.dismiss();
+                    int supabaseId = result.optInt("id", -1);
+                    updateSurveyUploadState(survey.getSurveyId(), supabaseId, stages);
+                    if (stages.isFullyComplete()) {
                         Toast.makeText(SurveyHistoryActivity.this,
-                                "Survey uploaded successfully", Toast.LENGTH_SHORT).show();
-                    } catch (Exception e) {
-                        Log.e(TAG, "Failed to persist upload status", e);
+                                R.string.upload_complete, Toast.LENGTH_SHORT).show();
+                    } else {
                         Toast.makeText(SurveyHistoryActivity.this,
-                                "Uploaded, but failed to save local status", Toast.LENGTH_SHORT).show();
+                                R.string.upload_partial, Toast.LENGTH_LONG).show();
                     }
                 });
             }
 
             @Override
-            public void onError(String error) {
-                runOnUiThread(() ->
+            public void onError(@NonNull String stage, @NonNull String message) {
+                runOnUiThread(() -> {
+                    progress.dismiss();
                     Toast.makeText(SurveyHistoryActivity.this,
-                        "Upload failed: " + error, Toast.LENGTH_SHORT).show());
+                            getString(R.string.upload_failed_stage, stage, message),
+                            Toast.LENGTH_LONG).show();
+                    SurveyUploadStages stages = SurveyCatalog.loadUploadStages(
+                            SurveyHistoryActivity.this, survey.getSurveyId());
+                    updateSurveyUploadState(survey.getSurveyId(),
+                            stages.supabaseSurveyId != null ? stages.supabaseSurveyId : -1,
+                            stages);
+                });
             }
         });
     }
 
-    private void updateSurveyUploadState(String surveyId, int supabaseSurveyId) {
+    private void updateSurveyUploadState(String surveyId, int supabaseSurveyId,
+                                         @NonNull SurveyUploadStages stages) {
         for (int i = 0; i < surveys.size(); i++) {
             SurveyData item = surveys.get(i);
             if (item.getSurveyId().equals(surveyId)) {
-                item.setUploadStatus(SurveyData.UPLOAD_STATUS_UPLOADED);
-                item.setSupabaseSurveyId(supabaseSurveyId > 0 ? supabaseSurveyId : null);
+                if (stages.isFullyComplete()) {
+                    item.setUploadStatus(SurveyData.UPLOAD_STATUS_UPLOADED);
+                } else if (stages.surveyUploaded) {
+                    item.setUploadStatus(SurveyData.UPLOAD_STATUS_PARTIAL);
+                }
+                if (supabaseSurveyId > 0) {
+                    item.setSupabaseSurveyId(supabaseSurveyId);
+                }
                 adapter.notifyItemChanged(i);
                 break;
             }
@@ -363,6 +389,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             private final TextView surveyName;
             private final TextView recoveredBadge;
             private final TextView uploadedBadge;
+            private final TextView errorBadge;
             private final TextView surveyId;
             private final TextView surveyDate;
             private final TextView avgSpeed;
@@ -373,12 +400,14 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             private final Button exportImagesButton;
             private final Button exportVideoButton;
             private final Button exportDetectionsButton;
+            private final Button viewErrorLogsButton;
 
             ViewHolder(View view) {
                 super(view);
                 surveyName = view.findViewById(R.id.surveyName);
                 recoveredBadge = view.findViewById(R.id.recoveredBadge);
                 uploadedBadge = view.findViewById(R.id.uploadedBadge);
+                errorBadge = view.findViewById(R.id.errorBadge);
                 surveyId = view.findViewById(R.id.surveyId);
                 surveyDate = view.findViewById(R.id.surveyDate);
                 avgSpeed = view.findViewById(R.id.avgSpeed);
@@ -389,6 +418,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 exportImagesButton = view.findViewById(R.id.exportImagesButton);
                 exportVideoButton = view.findViewById(R.id.exportVideoButton);
                 exportDetectionsButton = view.findViewById(R.id.exportDetectionsButton);
+                viewErrorLogsButton = view.findViewById(R.id.viewErrorLogsButton);
             }
 
             void bind(SurveyData survey) {
@@ -402,6 +432,10 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                     uploadedBadge.setVisibility(View.VISIBLE);
                     uploadToCloudButton.setText("UPLOADED");
                     uploadToCloudButton.setEnabled(false);
+                } else if (survey.isPartiallyUploaded()) {
+                    uploadedBadge.setVisibility(View.GONE);
+                    uploadToCloudButton.setText("RETRY UPLOAD");
+                    uploadToCloudButton.setEnabled(true);
                 } else {
                     uploadedBadge.setVisibility(View.GONE);
                     uploadToCloudButton.setText("UPLOAD TO CLOUD");
@@ -416,6 +450,19 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 avgVerticalAcc.setText(String.format(Locale.US, "Avg Vertical Acc: %.1f m/s²", 
                     survey.getAverageVerticalAcceleration()));
 
+                int errorCount = survey.getErrorCount() > 0
+                        ? survey.getErrorCount()
+                        : AppErrorLogger.countSurveyErrors(
+                                SurveyHistoryActivity.this, survey.getSurveyId());
+                if (errorCount > 0) {
+                    errorBadge.setVisibility(View.VISIBLE);
+                    errorBadge.setText(getString(R.string.survey_error_badge, errorCount));
+                    viewErrorLogsButton.setVisibility(View.VISIBLE);
+                } else {
+                    errorBadge.setVisibility(View.GONE);
+                    viewErrorLogsButton.setVisibility(View.GONE);
+                }
+
                 downloadKmlButton.setOnClickListener(v -> SurveyHistoryActivity.this.downloadKml(survey));
                 downloadMetadataButton.setOnClickListener(v -> SurveyHistoryActivity.this.downloadMetadata(survey));
                 uploadToCloudButton.setOnClickListener(v -> SurveyHistoryActivity.this.uploadToCloud(survey));
@@ -425,6 +472,11 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                     exportDetectionsButton.setOnClickListener(v ->
                             SurveyHistoryActivity.this.exportSurveyDetections(survey));
                 }
+                viewErrorLogsButton.setOnClickListener(v -> {
+                    Intent intent = new Intent(SurveyHistoryActivity.this, ErrorLogActivity.class);
+                    intent.putExtra(ErrorLogActivity.EXTRA_SURVEY_ID, survey.getSurveyId());
+                    startActivity(intent);
+                });
             }
         }
     }
@@ -782,6 +834,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
             startActivity(Intent.createChooser(shareIntent, chooserTitle));
         } catch (Exception e) {
             Log.e(TAG, "Error sharing file", e);
+            AppErrorLogger.recordError(this, e, TAG);
             Toast.makeText(this, "Error sharing file: " + e.getMessage(), Toast.LENGTH_SHORT).show();
         }
     }
@@ -813,6 +866,7 @@ public class SurveyHistoryActivity extends AppCompatActivity {
                 });
             } catch (Exception e) {
                 Log.e(TAG, "Save to Downloads failed", e);
+                AppErrorLogger.recordError(SurveyHistoryActivity.this, e, TAG);
                 runOnUiThread(() -> {
                     dlg.dismiss();
                     Toast.makeText(this, "Save failed: " + e.getMessage(),

@@ -33,19 +33,19 @@ public final class SurveyStorageTips {
         public final long videoBytes;
         public final long metadataBytes;
         public final long totalBytes;
-        public final float captureIntervalMeters;
+        public final float surveyIntervalMeters;
         public final float estimatedDistanceKm;
         public final boolean videoEnabled;
         public final boolean detectionEnabled;
 
         StorageEstimate(long imageBytes, long videoBytes, long metadataBytes,
-                        float captureIntervalMeters, float estimatedDistanceKm,
+                        float surveyIntervalMeters, float estimatedDistanceKm,
                         boolean videoEnabled, boolean detectionEnabled) {
             this.imageBytes = imageBytes;
             this.videoBytes = videoBytes;
             this.metadataBytes = metadataBytes;
             this.totalBytes = imageBytes + videoBytes + metadataBytes;
-            this.captureIntervalMeters = captureIntervalMeters;
+            this.surveyIntervalMeters = surveyIntervalMeters;
             this.estimatedDistanceKm = estimatedDistanceKm;
             this.videoEnabled = videoEnabled;
             this.detectionEnabled = detectionEnabled;
@@ -67,12 +67,14 @@ public final class SurveyStorageTips {
     @NonNull
     public static StorageEstimate estimateStorageNeeds(@NonNull Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_SURVEY_SETTINGS, Context.MODE_PRIVATE);
-        float captureInterval = prefs.getFloat(SettingsActivity.KEY_CAPTURE_INTERVAL, 5.0f);
+        float surveyInterval = prefs.getFloat(
+                SettingsActivity.KEY_IRI_INTERVAL_METERS,
+                SettingsActivity.DEFAULT_IRI_INTERVAL_METERS);
         boolean imageCaptureEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_IMAGE_CAPTURE, true);
         boolean videoEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_VIDEO, true);
         boolean detectionEnabled = prefs.getBoolean(SettingsActivity.KEY_ENABLE_DETECTION, true);
 
-        int estimatedImages = (int) (ESTIMATED_DISTANCE_KM * 1000 / captureInterval);
+        int estimatedImages = (int) (ESTIMATED_DISTANCE_KM * 1000 / surveyInterval);
         long imageBytes = imageCaptureEnabled ? estimatedImages * ESTIMATED_IMAGE_SIZE_BYTES : 0;
         long videoBytes = videoEnabled ? ESTIMATED_VIDEO_BYTES : 0;
         long metadataBytes = (long) (ESTIMATED_DISTANCE_KM * METADATA_BYTES_PER_KM);
@@ -81,7 +83,7 @@ public final class SurveyStorageTips {
                 imageBytes,
                 videoBytes,
                 metadataBytes,
-                captureInterval,
+                surveyInterval,
                 ESTIMATED_DISTANCE_KM,
                 videoEnabled,
                 detectionEnabled);
@@ -100,7 +102,7 @@ public final class SurveyStorageTips {
         tips.append(context.getString(R.string.storage_tips_intro));
         tips.append("\n");
 
-        if (estimate.captureIntervalMeters < 20) {
+        if (estimate.surveyIntervalMeters < 20) {
             tips.append("\n• ");
             tips.append(context.getString(R.string.storage_tip_interval));
         }

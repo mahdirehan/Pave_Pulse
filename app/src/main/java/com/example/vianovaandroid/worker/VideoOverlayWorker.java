@@ -17,6 +17,7 @@ import androidx.work.WorkerParameters;
 import com.example.vianovaandroid.R;
 import com.example.vianovaandroid.SettingsActivity;
 import com.example.vianovaandroid.detection.DetectionMetadata;
+import com.example.vianovaandroid.telemetry.AppErrorLogger;
 import com.example.vianovaandroid.video.DetectionTimeline;
 import com.example.vianovaandroid.video.VideoOverlayProcessor;
 import com.google.gson.Gson;
@@ -121,6 +122,7 @@ public class VideoOverlayWorker extends Worker {
             detections = parseDetections(detectionsJson);
         } catch (Exception e) {
             Log.e(TAG, "Failed to parse detections.json", e);
+            AppErrorLogger.recordError(ctx, e, TAG);
             return failure("Could not read detections: " + e.getMessage());
         }
         if (detections.isEmpty()) {
@@ -189,10 +191,9 @@ public class VideoOverlayWorker extends Worker {
             backup.renameTo(rawVideo);
             return failure("Could not promote overlay file to raw video name");
         }
-        // Remove the backup once the overlay is in place. Keeps the surveys
-        // folder lean; the user can always re-export if they want.
-        if (backup.exists() && !backup.delete()) {
-            Log.w(TAG, "Could not delete backup: " + backup);
+        // Retain raw backup (.raw.mp4) for cloud upload alongside overlay-final video.
+        if (backup.exists()) {
+            Log.d(TAG, "Retained raw backup for upload: " + backup.getAbsolutePath());
         }
 
         return Result.success(new Data.Builder()

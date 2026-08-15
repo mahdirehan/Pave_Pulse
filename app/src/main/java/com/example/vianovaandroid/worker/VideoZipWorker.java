@@ -3,6 +3,8 @@ package com.example.vianovaandroid.worker;
 import android.content.Context;
 import android.util.Log;
 
+import com.example.vianovaandroid.telemetry.AppErrorLogger;
+
 import androidx.annotation.NonNull;
 import androidx.work.Data;
 import androidx.work.Worker;
@@ -91,6 +93,7 @@ public class VideoZipWorker extends Worker {
 
         } catch (Exception e) {
             Log.e(TAG, "Video ZIP creation failed", e);
+            AppErrorLogger.recordError(getApplicationContext(), e, TAG);
             return Result.failure(new Data.Builder()
                     .putString("error", e.getMessage())
                     .build());

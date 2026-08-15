@@ -1,6 +1,7 @@
 package com.example.vianovaandroid.ui.home;
 
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
 import android.view.LayoutInflater;
@@ -15,6 +16,7 @@ import androidx.fragment.app.Fragment;
 
 import com.example.vianovaandroid.R;
 import com.example.vianovaandroid.SettingsActivity;
+import com.example.vianovaandroid.telemetry.AppErrorLogger;
 import com.example.vianovaandroid.survey.RecentSurveyNamesStore;
 import com.example.vianovaandroid.survey.SurveyCatalog;
 import com.example.vianovaandroid.survey.SurveyStorageTips;
@@ -135,13 +137,15 @@ public class HomeFragment extends Fragment {
      * Show dialog to enter survey name before starting
      */
     private void showNewSurveyDialog() {
-        if (getContext() == null) {
+        Context context = getContext();
+        if (context == null) {
             return;
         }
+        Context appContext = context.getApplicationContext();
 
         databaseExecutor.execute(() -> {
-            RecentSurveyNamesStore.seedFromSurveyCatalogIfEmpty(requireContext());
-            List<String> recentNames = RecentSurveyNamesStore.getRecentNames(requireContext());
+            RecentSurveyNamesStore.seedFromSurveyCatalogIfEmpty(appContext);
+            List<String> recentNames = RecentSurveyNamesStore.getRecentNames(appContext);
 
             if (getActivity() == null) {
                 return;
@@ -229,16 +233,18 @@ public class HomeFragment extends Fragment {
     }
 
     private void showStorageTipsHelp() {
-        if (!isAdded()) {
+        Context context = getContext();
+        if (context == null) {
             return;
         }
+        Context appContext = context.getApplicationContext();
 
         databaseExecutor.execute(() -> {
-            long freeBytes = SurveyStorageTips.getAvailableBytes(requireContext());
+            long freeBytes = SurveyStorageTips.getAvailableBytes(appContext);
             SurveyStorageTips.StorageEstimate estimate =
-                    SurveyStorageTips.estimateStorageNeeds(requireContext());
+                    SurveyStorageTips.estimateStorageNeeds(appContext);
             CharSequence message = SurveyStorageTips.buildTipsMessage(
-                    requireContext(), freeBytes, estimate);
+                    appContext, freeBytes, estimate);
 
             if (getActivity() == null) {
                 return;
@@ -256,11 +262,16 @@ public class HomeFragment extends Fragment {
      * Load survey statistics from database
      */
     private void loadSurveyStats() {
-        if (getContext() == null) return;
+        Context context = getContext();
+        if (context == null) return;
+        // Capture the application context on the UI thread. It outlives the
+        // fragment lifecycle, so background work never calls requireContext()
+        // after the fragment has been detached.
+        Context appContext = context.getApplicationContext();
 
         databaseExecutor.execute(() -> {
             try {
-                SurveyCatalog.Stats stats = SurveyCatalog.getStats(requireContext());
+                SurveyCatalog.Stats stats = SurveyCatalog.getStats(appContext);
 
                 if (getActivity() != null) {
                     getActivity().runOnUiThread(() -> {
@@ -269,7 +280,7 @@ public class HomeFragment extends Fragment {
                     });
                 }
             } catch (Exception e) {
-                e.printStackTrace();
+                AppErrorLogger.recordError(appContext, e, "HomeFragment");
                 if (getActivity() != null) {
                     getActivity().runOnUiThread(() -> {
                         textTotalSurveys.setText("0");

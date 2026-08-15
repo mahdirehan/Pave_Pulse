@@ -44,7 +44,8 @@ public class IriStreamWriter {
         return new File(surveyDir, FILE_NAME);
     }
 
-    public synchronized void writeReading(@NonNull SurveyManager.IRISegment segment) throws IOException {
+    public synchronized void writeReading(@NonNull SurveyManager.IRISegment segment, float rawIRI)
+            throws IOException {
         if (closed || writer == null) return;
         try {
             JSONObject obj = new JSONObject();
@@ -52,10 +53,15 @@ public class IriStreamWriter {
             obj.put("timestamp", isoFormat.format(new Date(segment.timestamp)));
             obj.put("latitude", segment.latitude);
             obj.put("longitude", segment.longitude);
+            obj.put("rawIRI", rawIRI);
             obj.put("eIRI", segment.eIRI);
             obj.put("distanceKm", segment.distanceKm);
             obj.put("windowDistanceMeters", segment.windowDistanceMeters);
             obj.put("speedKmh", segment.speedKmh);
+            obj.put("valid", segment.valid);
+            if (segment.flagReason != null) {
+                obj.put("flagReason", segment.flagReason);
+            }
             writer.write(obj.toString());
             writer.newLine();
             writer.flush();
@@ -63,6 +69,10 @@ public class IriStreamWriter {
         } catch (JSONException e) {
             throw new IOException("Failed to serialize IRI reading", e);
         }
+    }
+
+    public synchronized void writeReading(@NonNull SurveyManager.IRISegment segment) throws IOException {
+        writeReading(segment, segment.eIRI);
     }
 
     public synchronized int getReadingsWritten() {

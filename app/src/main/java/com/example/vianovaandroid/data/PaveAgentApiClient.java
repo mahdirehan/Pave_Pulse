@@ -5,6 +5,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
+import com.example.vianovaandroid.telemetry.AppErrorLogger;
 import androidx.annotation.NonNull;
 
 import okhttp3.Call;
@@ -81,6 +82,10 @@ public class PaveAgentApiClient {
         }
         return instance;
     }
+
+    private void telemetryError(@NonNull Throwable e) {
+        AppErrorLogger.recordError(context, e, TAG);
+    }
     
     // ========================================
     // API Endpoints
@@ -124,6 +129,7 @@ public class PaveAgentApiClient {
                 @Override
                 public void onFailure(@NonNull Call call, @NonNull IOException e) {
                     Log.e(TAG, "Check-in failed", e);
+                    telemetryError(e);
                     mainHandler.post(() -> callback.onError("Check-in failed: " + e.getMessage()));
                 }
                 
@@ -147,6 +153,7 @@ public class PaveAgentApiClient {
                         }
                     } catch (Exception e) {
                         Log.e(TAG, "Error processing check-in response", e);
+                        telemetryError(e);
                         mainHandler.post(() -> callback.onError("Error: " + e.getMessage()));
                     } finally {
                         if (response.body() != null) response.body().close();
@@ -155,6 +162,7 @@ public class PaveAgentApiClient {
             });
         } catch (Exception e) {
             Log.e(TAG, "Error creating check-in request", e);
+            telemetryError(e);
             callback.onError("Error: " + e.getMessage());
         }
     }
@@ -235,6 +243,7 @@ public class PaveAgentApiClient {
                 @Override
                 public void onFailure(@NonNull Call call, @NonNull IOException e) {
                     Log.e(TAG, "Upload data failed", e);
+                    telemetryError(e);
                     mainHandler.post(() -> callback.onError("Upload failed: " + e.getMessage()));
                 }
                 
@@ -259,6 +268,7 @@ public class PaveAgentApiClient {
                         }
                     } catch (Exception e) {
                         Log.e(TAG, "Error processing upload response", e);
+                        telemetryError(e);
                         mainHandler.post(() -> callback.onError("Error: " + e.getMessage()));
                     } finally {
                         if (response.body() != null) response.body().close();
@@ -267,6 +277,7 @@ public class PaveAgentApiClient {
             });
         } catch (Exception e) {
             Log.e(TAG, "Error creating upload request", e);
+            telemetryError(e);
             callback.onError("Error: " + e.getMessage());
         }
     }
@@ -320,6 +331,7 @@ public class PaveAgentApiClient {
                 @Override
                 public void onFailure(@NonNull Call call, @NonNull IOException e) {
                     Log.e(TAG, "Notify upload failed", e);
+                    telemetryError(e);
                     mainHandler.post(() -> callback.onError("Notify failed: " + e.getMessage()));
                 }
                 
@@ -343,6 +355,7 @@ public class PaveAgentApiClient {
                         }
                     } catch (Exception e) {
                         Log.e(TAG, "Error processing notify response", e);
+                        telemetryError(e);
                         mainHandler.post(() -> callback.onError("Error: " + e.getMessage()));
                     } finally {
                         if (response.body() != null) response.body().close();
@@ -351,6 +364,7 @@ public class PaveAgentApiClient {
             });
         } catch (Exception e) {
             Log.e(TAG, "Error creating notify request", e);
+            telemetryError(e);
             callback.onError("Error: " + e.getMessage());
         }
     }
@@ -377,6 +391,7 @@ public class PaveAgentApiClient {
                 @Override
                 public void onFailure(@NonNull Call call, @NonNull IOException e) {
                     Log.e(TAG, "Finish survey failed", e);
+                    telemetryError(e);
                     mainHandler.post(() -> callback.onError("Finish failed: " + e.getMessage()));
                 }
                 
@@ -401,6 +416,7 @@ public class PaveAgentApiClient {
                         }
                     } catch (Exception e) {
                         Log.e(TAG, "Error processing finish response", e);
+                        telemetryError(e);
                         mainHandler.post(() -> callback.onError("Error: " + e.getMessage()));
                     } finally {
                         if (response.body() != null) response.body().close();
@@ -409,6 +425,7 @@ public class PaveAgentApiClient {
             });
         } catch (Exception e) {
             Log.e(TAG, "Error creating finish request", e);
+            telemetryError(e);
             callback.onError("Error: " + e.getMessage());
         }
     }
@@ -434,6 +451,7 @@ public class PaveAgentApiClient {
                 @Override
                 public void onFailure(@NonNull Call call, @NonNull IOException e) {
                     Log.e(TAG, "Get status failed", e);
+                    telemetryError(e);
                     mainHandler.post(() -> callback.onError("Get status failed: " + e.getMessage()));
                 }
                 
@@ -459,6 +477,7 @@ public class PaveAgentApiClient {
                         }
                     } catch (Exception e) {
                         Log.e(TAG, "Error processing status response", e);
+                        telemetryError(e);
                         mainHandler.post(() -> callback.onError("Error: " + e.getMessage()));
                     } finally {
                         if (response.body() != null) response.body().close();
@@ -467,6 +486,7 @@ public class PaveAgentApiClient {
             });
         } catch (Exception e) {
             Log.e(TAG, "Error creating status request", e);
+            telemetryError(e);
             callback.onError("Error: " + e.getMessage());
         }
     }

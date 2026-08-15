@@ -1,5 +1,6 @@
 package com.example.vianovaandroid;
 
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.view.MenuItem;
@@ -12,23 +13,31 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.Toolbar;
 
+import com.example.vianovaandroid.telemetry.AppErrorLogger;
 import com.google.android.material.slider.RangeSlider;
 import com.google.android.material.slider.Slider;
 import com.google.android.material.switchmaterial.SwitchMaterial;
+import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.radiobutton.MaterialRadioButton;
 
 import java.util.List;
 import java.util.Locale;
 
 public class SettingsActivity extends AppCompatActivity {
-    private static final String PREFS_SURVEY_SETTINGS = "survey_settings";
+    public static final String PREFS_SURVEY_SETTINGS = "survey_settings";
+    /** @deprecated Legacy pref; use {@link #KEY_IRI_INTERVAL_METERS}. Kept for migration only. */
+    @Deprecated
     public static final String KEY_CAPTURE_INTERVAL = "capture_interval_meters";
-    private static final float DEFAULT_CAPTURE_INTERVAL = 5.0f;
     public static final String KEY_IRI_INTERVAL_METERS = "iri_interval_meters";
-    private static final float DEFAULT_IRI_INTERVAL_METERS = 10f;
+    public static final float DEFAULT_IRI_INTERVAL_METERS = 10f;
+    public static final float MAX_SURVEY_INTERVAL_METERS = 20f;
+
+    public static final String KEY_SURVEY_INTERVAL_UNIFIED_VERSION = "survey_interval_unified_version";
+    public static final int SURVEY_INTERVAL_UNIFIED_VERSION = 1;
     
     // New Preference Keys
     private static final String KEY_VEHICLE_TYPE = "vehicle_type";
@@ -44,13 +53,16 @@ public class SettingsActivity extends AppCompatActivity {
     private static final String KEY_IRI_BASELINE_OFFSET = "iri_baseline_offset";
     private static final String KEY_GRAVITY_FILTER_ALPHA = "gravity_filter_alpha";
     
-    // IRI Calibration Default Values
-    private static final float DEFAULT_NOISE_THRESHOLD = 0.10f;
-    private static final float DEFAULT_CALIBRATION_FACTOR = 0.80f;
-    private static final float DEFAULT_BASELINE_OFFSET = 0.0f;
-    private static final float DEFAULT_GRAVITY_FILTER_ALPHA = 0.90f;
-    private static final float DEFAULT_IRI_ALPHA = 0.80f;
-    private static final float DEFAULT_IRI_BETA = 0.30f;
+    // IRI Calibration Default Values (pre-tuning profile)
+    public static final String KEY_IRI_DEFAULTS_VERSION = "iri_defaults_version";
+    public static final int IRI_DEFAULTS_VERSION = 2;
+
+    public static final float DEFAULT_NOISE_THRESHOLD = 0.02f;
+    public static final float DEFAULT_CALIBRATION_FACTOR = 1.00f;
+    public static final float DEFAULT_BASELINE_OFFSET = 0.0f;
+    public static final float DEFAULT_GRAVITY_FILTER_ALPHA = 0.85f;
+    public static final float DEFAULT_IRI_ALPHA = 0.80f;
+    public static final float DEFAULT_IRI_BETA = 0.50f;
 
     // Image Capture Preference Keys
     public static final String KEY_ENABLE_IMAGE_CAPTURE = "enable_image_capture";
@@ -78,10 +90,6 @@ public class SettingsActivity extends AppCompatActivity {
     private SharedPreferences surveyPrefs;
     private Button calibrateButton;
     private Button resetCalibrationButton;
-    private Slider sliderCaptureInterval;
-    private TextView textIntervalValue;
-    private TextView labelCaptureInterval;
-    private TextView captureIntervalHelp;
     private SwitchMaterial switchEnableImageCapture;
 
     // Auto-Pause UI Elements
@@ -128,6 +136,18 @@ public class SettingsActivity extends AppCompatActivity {
     private Slider sliderMinConfidence;
     private TextView textMinConfidenceValue;
 
+    private TextView textErrorLogSummary;
+    private Button buttonViewErrorLogs;
+    private Button buttonClearErrorLogs;
+    private TextInputEditText editWebUiServerUrl;
+    private TextInputEditText editWebUiInternalApiKey;
+    private Button buttonSaveWebUiServerSettings;
+
+    private static final String PREFS_WEB_UI_SERVER = "web_ui_server_prefs";
+    private static final String KEY_WEB_UI_SERVER_URL = "web_ui_server_url";
+    private static final String KEY_INTERNAL_API_KEY = "internal_api_key";
+    private static final String DEFAULT_WEB_UI_SERVER_URL = "https://eiri-api.yourdomain.com";
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -147,17 +167,9 @@ public class SettingsActivity extends AppCompatActivity {
         // Initialize views
         calibrateButton = findViewById(R.id.calibrateButton);
         resetCalibrationButton = findViewById(R.id.resetCalibrationButton);
-        sliderCaptureInterval = findViewById(R.id.sliderCaptureInterval);
-        textIntervalValue = findViewById(R.id.textIntervalValue);
-        labelCaptureInterval = findViewById(R.id.labelCaptureInterval);
-        captureIntervalHelp = findViewById(R.id.captureIntervalHelp);
         switchEnableImageCapture = findViewById(R.id.switchEnableImageCapture);
         switchKeepScreenOn = findViewById(R.id.switchKeepScreenOn);
 
-        // Set up capture interval slider
-        setupCaptureIntervalSlider();
-
-        // Set up image-capture master toggle (gates the interval slider above).
         setupImageCaptureSettings();
 
         // Set up click listeners
@@ -190,6 +202,72 @@ public class SettingsActivity extends AppCompatActivity {
 
         // --- IRI Calibration Setup (LCMS Alignment) ---
         setupIriCalibrationSliders();
+
+        setupWebUiServerSettings();
+        setupErrorLogSection();
+    }
+
+    private void setupWebUiServerSettings() {
+        editWebUiServerUrl = findViewById(R.id.editWebUiServerUrl);
+        editWebUiInternalApiKey = findViewById(R.id.editWebUiInternalApiKey);
+        buttonSaveWebUiServerSettings = findViewById(R.id.buttonSaveWebUiServerSettings);
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_WEB_UI_SERVER, MODE_PRIVATE);
+        if (editWebUiServerUrl != null) {
+            editWebUiServerUrl.setText(prefs.getString(KEY_WEB_UI_SERVER_URL, DEFAULT_WEB_UI_SERVER_URL));
+        }
+
+        if (buttonSaveWebUiServerSettings != null) {
+            buttonSaveWebUiServerSettings.setOnClickListener(v -> {
+                SharedPreferences.Editor editor = prefs.edit();
+                if (editWebUiServerUrl != null) {
+                    String url = editWebUiServerUrl.getText() != null
+                            ? editWebUiServerUrl.getText().toString().trim()
+                            : DEFAULT_WEB_UI_SERVER_URL;
+                    editor.putString(KEY_WEB_UI_SERVER_URL, url.isEmpty() ? DEFAULT_WEB_UI_SERVER_URL : url);
+                }
+                if (editWebUiInternalApiKey != null) {
+                    String key = editWebUiInternalApiKey.getText() != null
+                            ? editWebUiInternalApiKey.getText().toString().trim()
+                            : "";
+                    editor.putString(KEY_INTERNAL_API_KEY, key);
+                }
+                editor.apply();
+                Toast.makeText(this, R.string.web_ui_server_saved, Toast.LENGTH_SHORT).show();
+            });
+        }
+    }
+
+    private void setupErrorLogSection() {
+        textErrorLogSummary = findViewById(R.id.textErrorLogSummary);
+        buttonViewErrorLogs = findViewById(R.id.buttonViewErrorLogs);
+        buttonClearErrorLogs = findViewById(R.id.buttonClearErrorLogs);
+
+        buttonViewErrorLogs.setOnClickListener(v ->
+                startActivity(new Intent(this, ErrorLogActivity.class)));
+
+        buttonClearErrorLogs.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle(R.string.error_log_clear_button)
+                .setMessage(R.string.error_log_clear_confirm)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                    AppErrorLogger.clearGlobal(this);
+                    refreshErrorLogSummary();
+                    Toast.makeText(this, R.string.error_log_cleared, Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshErrorLogSummary();
+    }
+
+    private void refreshErrorLogSummary() {
+        if (textErrorLogSummary == null) return;
+        int count = AppErrorLogger.countGlobal(this);
+        textErrorLogSummary.setText(getString(R.string.error_log_section_summary, count));
     }
     
     private void setupGeneralSettings() {
@@ -299,28 +377,15 @@ public class SettingsActivity extends AppCompatActivity {
 
     /**
      * Wire the image-capture master toggle. When it is off, no photos are taken during a
-     * survey - the interval slider is greyed out to reflect that it has no effect.
-     * GPS / sensor / IRI recording is unaffected.
+     * survey. GPS / sensor / IRI recording is unaffected.
      */
     private void setupImageCaptureSettings() {
         boolean imageCaptureEnabled = surveyPrefs.getBoolean(KEY_ENABLE_IMAGE_CAPTURE, true);
         switchEnableImageCapture.setChecked(imageCaptureEnabled);
-        applyImageCaptureSubControlsEnabled(imageCaptureEnabled);
 
         switchEnableImageCapture.setOnCheckedChangeListener((b, isChecked) -> {
             surveyPrefs.edit().putBoolean(KEY_ENABLE_IMAGE_CAPTURE, isChecked).apply();
-            applyImageCaptureSubControlsEnabled(isChecked);
         });
-    }
-
-    /** Grey out the capture-interval slider + labels when image capture is turned off. */
-    private void applyImageCaptureSubControlsEnabled(boolean enabled) {
-        float alpha = enabled ? 1.0f : 0.4f;
-        sliderCaptureInterval.setEnabled(enabled);
-        sliderCaptureInterval.setAlpha(alpha);
-        textIntervalValue.setAlpha(alpha);
-        if (labelCaptureInterval != null) labelCaptureInterval.setAlpha(alpha);
-        if (captureIntervalHelp != null) captureIntervalHelp.setAlpha(alpha);
     }
 
     /**
@@ -441,41 +506,6 @@ public class SettingsActivity extends AppCompatActivity {
         if (textMinConfidenceValue != null) textMinConfidenceValue.setAlpha(alpha);
     }
     
-    private void setupCaptureIntervalSlider() {
-        // Load saved interval or use default
-        float savedInterval = surveyPrefs.getFloat(KEY_CAPTURE_INTERVAL, DEFAULT_CAPTURE_INTERVAL);
-        savedInterval = snapToSliderStep(savedInterval, 5f, 100f, 5f);
-        sliderCaptureInterval.setValue(savedInterval);
-        updateIntervalText(savedInterval);
-        
-        // Listen for changes
-        sliderCaptureInterval.addOnChangeListener((slider, value, fromUser) -> {
-            updateIntervalText(value);
-            // Save immediately when user changes
-            if (fromUser) {
-                surveyPrefs.edit()
-                    .putFloat(KEY_CAPTURE_INTERVAL, value)
-                    .apply();
-            }
-        });
-        
-        // Show confirmation when user releases the slider
-        sliderCaptureInterval.addOnSliderTouchListener(new Slider.OnSliderTouchListener() {
-            @Override
-            public void onStartTrackingTouch(Slider slider) {
-                // Not needed
-            }
-            
-            @Override
-            public void onStopTrackingTouch(Slider slider) {
-                float value = slider.getValue();
-                Toast.makeText(SettingsActivity.this, 
-                    String.format(Locale.US, "Capture interval set to %.0f meters", value), 
-                    Toast.LENGTH_SHORT).show();
-            }
-        });
-    }
-    
     private void setupVehicleTypeSpinner() {
         spinnerVehicleType = findViewById(R.id.spinnerVehicleType);
         ArrayAdapter<CharSequence> adapter = ArrayAdapter.createFromResource(this,
@@ -555,7 +585,7 @@ public class SettingsActivity extends AppCompatActivity {
             public void onStopTrackingTouch(Slider slider) {
                 float value = slider.getValue();
                 Toast.makeText(SettingsActivity.this,
-                        String.format(Locale.US, "IRI interval set to %.0f meters", value),
+                        String.format(Locale.US, "Survey interval set to %.0f meters", value),
                         Toast.LENGTH_SHORT).show();
             }
         });
@@ -567,8 +597,8 @@ public class SettingsActivity extends AppCompatActivity {
         textAlphaValue = findViewById(R.id.textAlphaValue);
         textBetaValue = findViewById(R.id.textBetaValue);
 
-        float savedAlpha = surveyPrefs.getFloat(KEY_IRI_ALPHA, 0.8f);
-        float savedBeta = surveyPrefs.getFloat(KEY_IRI_BETA, 0.5f);
+        float savedAlpha = surveyPrefs.getFloat(KEY_IRI_ALPHA, DEFAULT_IRI_ALPHA);
+        float savedBeta = surveyPrefs.getFloat(KEY_IRI_BETA, DEFAULT_IRI_BETA);
 
         // Snap to valid slider steps
         savedAlpha = snapToSliderStep(savedAlpha, 0f, 1f, 0.05f);
@@ -657,19 +687,25 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     /**
-     * Reset all IRI calibration parameters to calibrated defaults (LCMS-aligned values).
-     * Sets: α=0.80, β=0.30, noise=0.10, factor=0.80, offset=0.0
+     * Writes pre-tuning IRI calibration defaults into survey_settings prefs.
+     * Sets: α=0.80, β=0.50, noise=0.02, factor=1.00, offset=0.0, gravity=0.85
      */
-    private void resetIriToDefaults() {
-        SharedPreferences.Editor editor = surveyPrefs.edit();
-        
-        // Reset all IRI calibration values to defaults
+    public static void applyIriDefaultPrefs(SharedPreferences.Editor editor) {
         editor.putFloat(KEY_IRI_ALPHA, DEFAULT_IRI_ALPHA);
         editor.putFloat(KEY_IRI_BETA, DEFAULT_IRI_BETA);
         editor.putFloat(KEY_NOISE_THRESHOLD, DEFAULT_NOISE_THRESHOLD);
         editor.putFloat(KEY_IRI_CALIBRATION_FACTOR, DEFAULT_CALIBRATION_FACTOR);
         editor.putFloat(KEY_IRI_BASELINE_OFFSET, DEFAULT_BASELINE_OFFSET);
         editor.putFloat(KEY_GRAVITY_FILTER_ALPHA, DEFAULT_GRAVITY_FILTER_ALPHA);
+    }
+
+    /**
+     * Reset all IRI calibration parameters to default values.
+     * Sets: α=0.80, β=0.50, noise=0.02, factor=1.00, offset=0.0, gravity=0.85
+     */
+    private void resetIriToDefaults() {
+        SharedPreferences.Editor editor = surveyPrefs.edit();
+        applyIriDefaultPrefs(editor);
         editor.apply();
 
         // Update Alpha/Beta sliders (in sensitivity section)
@@ -699,10 +735,6 @@ public class SettingsActivity extends AppCompatActivity {
         Toast.makeText(this, R.string.iri_defaults_reset_toast, Toast.LENGTH_SHORT).show();
     }
     
-    private void updateIntervalText(float value) {
-        textIntervalValue.setText(String.format(Locale.US, "%.0f m", value));
-    }
-
     private void updateIriIntervalText(float value) {
         if (textIriIntervalValue != null) {
             textIriIntervalValue.setText(String.format(Locale.US, "%.0f m", value));

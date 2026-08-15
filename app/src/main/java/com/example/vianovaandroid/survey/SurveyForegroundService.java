@@ -22,6 +22,9 @@ import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+
+import com.example.vianovaandroid.telemetry.AppErrorLogger;
+import com.example.vianovaandroid.telemetry.ErrorKind;
 import androidx.camera.core.CameraSelector;
 import androidx.camera.core.ImageAnalysis;
 import androidx.camera.core.ImageCapture;
@@ -407,6 +410,7 @@ public class SurveyForegroundService extends LifecycleService {
                 }
             } catch (ExecutionException | InterruptedException e) {
                 Log.e(TAG, "CameraX provider init failed", e);
+                AppErrorLogger.recordError(this, e, TAG);
                 videoUnsupported = true;
                 if (stateListener != null) {
                     stateListener.onVideoUnsupported("Camera init failed");
@@ -470,6 +474,7 @@ public class SurveyForegroundService extends LifecycleService {
                 cameraProvider.bindToLifecycle(this, selector, preview, imageCapture);
             } catch (Exception e2) {
                 Log.e(TAG, "Image-only fallback bind also failed", e2);
+                AppErrorLogger.recordError(this, e2, TAG);
             }
             if (stateListener != null) {
                 stateListener.onVideoUnsupported(
@@ -591,6 +596,7 @@ public class SurveyForegroundService extends LifecycleService {
             Log.i(TAG, "YoloDetector initialized (backend=" + det.getActiveBackend() + ")");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to initialize YoloDetector", t);
+            AppErrorLogger.recordError(this, t, TAG);
             yoloDetector = null;
             detectionAvailable = false;
             DetectionListener l = detectionListener;
@@ -845,6 +851,12 @@ public class SurveyForegroundService extends LifecycleService {
 
             if (hasError) {
                 Log.e(TAG, "VideoRecord Finalize error code=" + fin.getError(), fin.getCause());
+                if (fin.getCause() != null) {
+                    AppErrorLogger.recordError(this, fin.getCause(), TAG);
+                } else {
+                    AppErrorLogger.recordMessage(this, ErrorKind.ERROR,
+                            TAG, "VideoRecord finalize error code=" + fin.getError());
+                }
                 // Even on most "errors" (e.g. FILE_SIZE_LIMIT_REACHED, INSUFFICIENT_STORAGE)
                 // the partial mp4 IS valid and on disk. We still record a result so the user
                 // can recover the partial footage.
